@@ -11,7 +11,7 @@ import sqlite3
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -106,11 +106,17 @@ class Conversation(BaseModel):
     title: str
     created_at: datetime
     updated_at: datetime
+    pinned: bool = False
     messages: list[Message] = Field(default_factory=list)
 
 
 class ConversationCreate(BaseModel):
     title: str = Field(min_length=1, max_length=120)
+
+
+class ConversationUpdate(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    pinned: bool | None = None
 
 
 class RunMetric(BaseModel):
@@ -143,6 +149,8 @@ class ChatRequest(BaseModel):
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_tokens: int = Field(default=4096, ge=1, le=64_000)
     conversation_id: str | None = None
+    # The last user message, when this run should take the place of that turn.
+    replace_message_id: str | None = None
 
 
 class PromptRevision(BaseModel):
@@ -268,11 +276,22 @@ class CostBreakdown(BaseModel):
     average_latency_ms: int
 
 
+class DailyUsage(BaseModel):
+    day: str
+    runs: int = 0
+    failed_runs: int = 0
+    tokens: int = 0
+    total_cost_usd: float | None = None
+
+
 class CostAnalytics(BaseModel):
     total_runs: int
+    failed_runs: int
+    average_latency_ms: int
     total_tokens: int
     total_cost_usd: float | None
     by_model: list[CostBreakdown]
+    daily: list[DailyUsage]
 
 
 def now() -> datetime:
@@ -459,6 +478,10 @@ def initialize_database() -> None:
             CREATE INDEX IF NOT EXISTS test_case_runs_suite_run_id ON test_case_runs(suite_run_id);
             """
         )
+        # Databases created before runs could be pinned.
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(conversations)")}
+        if "pinned" not in columns:
+            connection.execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
 
 
 def to_provider(spec: ProviderSpec) -> Provider:
@@ -482,7 +505,7 @@ def row_to_message(row: sqlite3.Row) -> Message:
 
 
 def row_to_conversation(row: sqlite3.Row, messages: list[Message] | None = None) -> Conversation:
-    return Conversation(id=row["id"], title=row["title"], created_at=row["created_at"], updated_at=row["updated_at"], messages=messages or [])
+    return Conversation(id=row["id"], title=row["title"], created_at=row["created_at"], updated_at=row["updated_at"], pinned=bool(row["pinned"]), messages=messages or [])
 
 
 def row_to_run(row: sqlite3.Row) -> RunMetric:
@@ -527,7 +550,7 @@ def create_conversation_record(title: str) -> Conversation:
 
 def get_conversation_record(conversation_id: str, include_messages: bool = True) -> Conversation | None:
     with db_connection() as connection:
-        conversation_row = connection.execute("SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        conversation_row = connection.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
         if conversation_row is None:
             return None
         messages: list[Message] = []
@@ -543,6 +566,19 @@ def persist_message(conversation_id: str, role: Literal["user", "assistant", "sy
         connection.execute("INSERT INTO messages (id, conversation_id, role, content, model, created_at) VALUES (?, ?, ?, ?, ?, ?)", (message.id, conversation_id, message.role, message.content, message.model, message.created_at.isoformat()))
         connection.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now_string(), conversation_id))
     return message
+
+
+def delete_messages(message_ids: list[str]) -> None:
+    with db_connection() as connection:
+        connection.executemany("DELETE FROM messages WHERE id = ?", [(message_id,) for message_id in message_ids])
+
+
+def split_last_turn(messages: list[Message], message_id: str) -> tuple[list[Message], list[str]]:
+    """Return the history before the last turn, and the ids of the messages that make up that turn."""
+    index = max((position for position, message in enumerate(messages) if message.role == "user"), default=None)
+    if index is None or messages[index].id != message_id:
+        raise HTTPException(status_code=409, detail="This run has changed since you opened it. Open it again and retry.")
+    return messages[:index], [message.id for message in messages[index:] if message.role != "system"]
 
 
 def persist_run(conversation_id: str, request: ChatRequest, status: Literal["complete", "error", "stopped"], latency_ms: int, prompt_tokens: int, completion_tokens: int, token_source: Literal["estimated", "provider"] = "estimated") -> RunMetric:
@@ -630,7 +666,8 @@ async def execute_prompt(reservation: int, spec: ProviderSpec, model: str, syste
     return Execution(text.strip(), latency_ms, prompt_tokens, completion_tokens, token_source, cost, error_text)
 
 
-async def stream_response(reservation: int, request: ChatRequest, conversation: Conversation, spec: ProviderSpec, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+async def stream_response(reservation: int, request: ChatRequest, conversation: Conversation, spec: ProviderSpec, messages: list[dict[str, str]], prompt_id: str = "", replaced_ids: list[str] | None = None) -> AsyncIterator[str]:
+    """Stream one reply. A turn being replaced is removed only once its replacement has text."""
     started_at = time.perf_counter()
     text = ""
     usage = RunUsage()
@@ -643,10 +680,14 @@ async def stream_response(reservation: int, request: ChatRequest, conversation: 
         prompt_tokens, completion_tokens, token_source = resolve_tokens(usage, messages, text)
         return persist_run(conversation.id, request, status, latency_ms, prompt_tokens, completion_tokens, token_source)
 
+    def finish_replacement() -> None:
+        if replaced_ids:
+            delete_messages(replaced_ids if text.strip() else [prompt_id])
+
     source = meter.stream(reservation, spec, request.model, messages, request.max_tokens, request.temperature, usage)
     try:
         # Sent first so a run that is stopped or fails can still be continued in the same conversation.
-        yield sse({"type": "start", "conversation_id": conversation.id, "title": conversation.title})
+        yield sse({"type": "start", "conversation_id": conversation.id, "title": conversation.title, "prompt_id": prompt_id})
         async for token in source:
             text += token
             yield sse({"type": "token", "content": token})
@@ -654,6 +695,7 @@ async def stream_response(reservation: int, request: ChatRequest, conversation: 
             raise RuntimeError(empty_response_error(usage))
         assistant_message = persist_message(conversation.id, "assistant", text.strip(), request.model)
         metrics = record("complete")
+        finish_replacement()
         yield sse({"type": "complete", "conversation_id": conversation.id, "title": conversation.title, "message_id": assistant_message.id, "truncated": usage.finish_reason == "length", "metrics": metrics.model_dump(mode="json")})
     except (asyncio.CancelledError, GeneratorExit):
         # The browser disconnected or the user pressed Stop: keep what was generated.
@@ -661,10 +703,13 @@ async def stream_response(reservation: int, request: ChatRequest, conversation: 
             if text.strip():
                 persist_message(conversation.id, "assistant", text.strip(), request.model)
             record("stopped")
+            finish_replacement()
         raise
     except Exception as error:
         if not recorded:
             record("error")
+            if replaced_ids:
+                delete_messages([prompt_id])
         yield sse({"type": "error", "message": str(error) or "The provider run failed."})
     finally:
         await source.aclose()
@@ -796,18 +841,71 @@ def usage_today() -> UsageToday:
     return UsageToday(runs=runs, daily_runs=limits.daily_runs, tokens=tokens, daily_tokens=limits.daily_tokens, max_output_tokens=limits.max_output_tokens, resets_at=resets_at())
 
 
+# Every model call that has a saved result, whichever screen started it.
+ALL_RUNS_SQL = """
+    SELECT provider, model, status, prompt_tokens + completion_tokens AS tokens, cost_usd, latency_ms, created_at
+      FROM runs WHERE mode = 'live'
+    UNION ALL
+    SELECT provider, model, status, prompt_tokens + completion_tokens, cost_usd, latency_ms, created_at
+      FROM comparison_results WHERE comparison_id IN (SELECT id FROM comparisons WHERE mode = 'live')
+    UNION ALL
+    SELECT test_suite_runs.provider, test_suite_runs.model, test_case_runs.status,
+           test_case_runs.prompt_tokens + test_case_runs.completion_tokens, test_case_runs.cost_usd,
+           test_case_runs.latency_ms, test_case_runs.created_at
+      FROM test_case_runs INNER JOIN test_suite_runs ON test_suite_runs.id = test_case_runs.suite_run_id
+     WHERE test_suite_runs.mode = 'live'
+"""
+
+
 @app.get("/api/analytics/costs", response_model=CostAnalytics, tags=["analytics"])
-def cost_analytics() -> CostAnalytics:
+def cost_analytics(
+    days: int | None = Query(default=None, ge=1, le=365),
+    utc_offset_minutes: int = Query(default=0, ge=-840, le=840),
+) -> CostAnalytics:
+    """Totals for the last `days` local days, or for all time. Failed runs are counted separately."""
+    shift = f"{utc_offset_minutes:+d} minutes"
+    today = (now() + timedelta(minutes=utc_offset_minutes)).date()
+    first = today - timedelta(days=days - 1) if days else None
+    source = f"SELECT *, date(created_at, ?) AS day FROM ({ALL_RUNS_SQL})"  # noqa: S608 - no user text
+    since = first.isoformat() if first else ""
     with db_connection() as connection:
-        rows = connection.execute("""SELECT provider, model, COUNT(*) AS runs, SUM(prompt_tokens + completion_tokens) AS tokens, SUM(cost_usd) AS total_cost_usd, AVG(latency_ms) AS average_latency_ms FROM (SELECT provider, model, prompt_tokens, completion_tokens, cost_usd, latency_ms FROM runs WHERE status != 'error' AND mode = 'live' UNION ALL SELECT provider, model, prompt_tokens, completion_tokens, cost_usd, latency_ms FROM comparison_results WHERE status = 'complete' AND comparison_id IN (SELECT id FROM comparisons WHERE mode = 'live') UNION ALL SELECT test_suite_runs.provider, test_suite_runs.model, test_case_runs.prompt_tokens, test_case_runs.completion_tokens, test_case_runs.cost_usd, test_case_runs.latency_ms FROM test_case_runs INNER JOIN test_suite_runs ON test_suite_runs.id = test_case_runs.suite_run_id WHERE test_case_runs.status = 'complete' AND test_suite_runs.mode = 'live') GROUP BY provider, model ORDER BY total_cost_usd DESC, tokens DESC""").fetchall()
+        rows = connection.execute(
+            f"""SELECT provider, model, COUNT(*) AS runs, SUM(tokens) AS tokens, SUM(cost_usd) AS total_cost_usd,
+                       AVG(latency_ms) AS average_latency_ms
+                  FROM ({source}) WHERE status != 'error' AND day >= ?
+                 GROUP BY provider, model ORDER BY total_cost_usd DESC, tokens DESC""",
+            (shift, since),
+        ).fetchall()
+        day_rows = connection.execute(
+            f"""SELECT day, SUM(status != 'error') AS runs, SUM(status = 'error') AS failed_runs,
+                       SUM(CASE WHEN status != 'error' THEN tokens ELSE 0 END) AS tokens,
+                       SUM(CASE WHEN status != 'error' THEN cost_usd END) AS total_cost_usd
+                  FROM ({source}) WHERE day >= ? GROUP BY day""",
+            (shift, since),
+        ).fetchall()
     breakdown = [CostBreakdown(provider=row["provider"], model=row["model"], runs=row["runs"], tokens=row["tokens"] or 0, total_cost_usd=row["total_cost_usd"], average_latency_ms=round(row["average_latency_ms"] or 0)) for row in rows]
-    return CostAnalytics(total_runs=sum(item.runs for item in breakdown), total_tokens=sum(item.tokens for item in breakdown), total_cost_usd=round(sum(item.total_cost_usd or 0 for item in breakdown), 8) if any(item.total_cost_usd is not None for item in breakdown) else None, by_model=breakdown)
+    by_day = {row["day"]: DailyUsage(**dict(row)) for row in day_rows}
+    daily: list[DailyUsage] = []
+    if first and days:
+        for index in range(days):
+            day = (first + timedelta(days=index)).isoformat()
+            daily.append(by_day.get(day) or DailyUsage(day=day))
+    total_runs = sum(item.runs for item in breakdown)
+    return CostAnalytics(
+        total_runs=total_runs,
+        failed_runs=sum(item.failed_runs for item in by_day.values()),
+        total_tokens=sum(item.tokens for item in breakdown),
+        total_cost_usd=round(sum(item.total_cost_usd or 0 for item in breakdown), 8) if any(item.total_cost_usd is not None for item in breakdown) else None,
+        average_latency_ms=round(sum(item.average_latency_ms * item.runs for item in breakdown) / total_runs) if total_runs else 0,
+        by_model=breakdown,
+        daily=daily,
+    )
 
 
 @app.get("/api/conversations", response_model=list[Conversation], tags=["conversations"])
 def list_conversations() -> list[Conversation]:
     with db_connection() as connection:
-        rows = connection.execute("SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC LIMIT 50").fetchall()
+        rows = connection.execute("SELECT * FROM conversations ORDER BY pinned DESC, updated_at DESC LIMIT 50").fetchall()
     return [row_to_conversation(row) for row in rows]
 
 
@@ -819,6 +917,22 @@ def create_conversation(payload: ConversationCreate) -> Conversation:
 @app.get("/api/conversations/{conversation_id}", response_model=Conversation, tags=["conversations"])
 def get_conversation(conversation_id: str) -> Conversation:
     conversation = get_conversation_record(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conversation
+
+
+@app.patch("/api/conversations/{conversation_id}", response_model=Conversation, tags=["conversations"])
+def update_conversation(conversation_id: str, payload: ConversationUpdate) -> Conversation:
+    title = payload.title.strip() if payload.title is not None else None
+    if title == "":
+        raise HTTPException(status_code=422, detail="Enter a name for this run.")
+    with db_connection() as connection:
+        connection.execute(
+            "UPDATE conversations SET title = COALESCE(?, title), pinned = COALESCE(?, pinned) WHERE id = ?",
+            (title, payload.pinned, conversation_id),
+        )
+    conversation = get_conversation_record(conversation_id, include_messages=False)
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return conversation
@@ -840,11 +954,14 @@ def delete_conversation(conversation_id: str) -> Response:
 @app.post("/api/chat/stream", tags=["chat"])
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
     spec = require_live_provider(request.provider)
+    replaced_ids: list[str] = []
     if request.conversation_id:
         conversation = get_conversation_record(request.conversation_id)
         if conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
         history = conversation.messages
+        if request.replace_message_id:
+            history, replaced_ids = split_last_turn(history, request.replace_message_id)
     else:
         conversation, history = None, []
 
@@ -857,8 +974,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     previous_system = next((message.content for message in reversed(conversation.messages) if message.role == "system"), None)
     if previous_system != request.system_prompt:
         persist_message(conversation.id, "system", request.system_prompt)
-    persist_message(conversation.id, "user", request.prompt)
-    return StreamingResponse(stream_response(reservation, request, conversation, spec, messages), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+    prompt_id = persist_message(conversation.id, "user", request.prompt).id
+    return StreamingResponse(stream_response(reservation, request, conversation, spec, messages, prompt_id, replaced_ids), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/prompts", response_model=list[PromptTemplate], tags=["prompts"])

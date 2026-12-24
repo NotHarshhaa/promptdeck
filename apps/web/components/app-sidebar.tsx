@@ -10,8 +10,10 @@ import {
   LogOut,
   type LucideIcon,
   MessageSquareText,
+  Pin,
   PlugZap,
   Plus,
+  Search,
   ShieldCheck,
   TestTube2,
   Trash2,
@@ -21,7 +23,7 @@ import { PromptDeckLogo } from "@/components/promptdeck-logo"
 import { ThemeToggle } from "@/components/theme-toggle"
 import type { Conversation, NavigationItem } from "@/lib/workspace"
 
-const sections: { title: string; items: { label: NavigationItem; icon: LucideIcon }[] }[] = [
+export const sections: { title: string; items: { label: NavigationItem; name?: string; icon: LucideIcon }[] }[] = [
   {
     title: "Build",
     items: [
@@ -41,7 +43,7 @@ const sections: { title: string; items: { label: NavigationItem; icon: LucideIco
   {
     title: "Review",
     items: [
-      { label: "Cost analytics", icon: BarChart3 },
+      { label: "Cost analytics", name: "Usage and cost", icon: BarChart3 },
       { label: "Run history", icon: History },
       { label: "Exports", icon: Download },
       { label: "Providers", icon: PlugZap },
@@ -56,6 +58,7 @@ export function AppSidebar({
   apiOnline,
   conversationId,
   conversations,
+  onSearch,
   onNavigate,
   onOpenConversation,
   onStartNewRun,
@@ -67,6 +70,7 @@ export function AppSidebar({
   apiOnline: boolean | null
   conversationId: string | null
   conversations: Conversation[]
+  onSearch: () => void
   onNavigate: (destination: NavigationItem) => void
   onOpenConversation: (id: string) => void
   onStartNewRun: () => void
@@ -88,12 +92,20 @@ export function AppSidebar({
         >
           <Plus className="size-4" /> New run
         </button>
+        <button
+          onClick={onSearch}
+          aria-keyshortcuts="Control+K Meta+K"
+          className={`mt-1 flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-left text-sm transition-colors hover:bg-sidebar-hover hover:text-white ${focusRing}`}
+        >
+          <Search className="size-4" /> <span className="flex-1">Search</span>
+          <kbd className="font-sans text-[13px] opacity-75 max-lg:hidden">Ctrl K</kbd>
+        </button>
 
         <nav aria-label="Workspace">
           {sections.map((section) => (
             <div key={section.title} className="mt-5">
               <p className="px-3 pb-1.5 text-[13px] opacity-75">{section.title}</p>
-              {section.items.map(({ label, icon: Icon }) => {
+              {section.items.map(({ label, name, icon: Icon }) => {
                 const isActive = activeNav === label
                 return (
                   <button
@@ -105,7 +117,7 @@ export function AppSidebar({
                     }`}
                   >
                     <Icon className={`size-4 ${isActive ? "text-[#9a1b9f]" : ""}`} />
-                    {label}
+                    {name ?? label}
                   </button>
                 )
               })}
@@ -126,8 +138,9 @@ export function AppSidebar({
                 <button
                   onClick={() => onOpenConversation(conversation.id)}
                   title={conversation.title}
-                  className={`h-9 min-w-0 flex-1 truncate rounded-lg px-3 text-left text-sm ${focusRing}`}
+                  className={`h-9 min-w-0 flex-1 truncate rounded-lg px-3 items-center gap-2 text-left text-sm ${focusRing}`}
                 >
+                  {conversation.pinned && <Pin className="mr-1.5 inline size-3.5 -translate-y-px fill-current opacity-80" aria-label="Pinned" />}
                   {conversation.title}
                 </button>
                 <button

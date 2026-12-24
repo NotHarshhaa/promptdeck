@@ -18,6 +18,7 @@ import {
   XCircle,
 } from "lucide-react"
 
+import { AnalyticsView } from "@/components/analytics-view"
 import { MarkdownMessage } from "@/components/markdown-message"
 import { ModelPicker, ProviderSelect } from "@/components/model-picker"
 import { QualityWorkspace, type QualityView } from "@/components/quality-workspace"
@@ -27,7 +28,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip"
-import { apiFetch, errorText, type Provider, requestJson } from "@/lib/api"
+import { downloadRun, errorText, type ExportFormat, type Provider, requestJson } from "@/lib/api"
 
 export type FeatureView = "Compare models" | "Prompt library" | "Cost analytics" | "Evaluations" | "Exports" | QualityView
 
@@ -76,22 +77,6 @@ type PromptTemplate = {
   latest_version: number
   updated_at: string
   revisions: PromptRevision[]
-}
-
-type CostBreakdown = {
-  provider: string
-  model: string
-  runs: number
-  tokens: number
-  total_cost_usd: number | null
-  average_latency_ms: number
-}
-
-type CostAnalytics = {
-  total_runs: number
-  total_tokens: number
-  total_cost_usd: number | null
-  by_model: CostBreakdown[]
 }
 
 type EvaluationResult = {
@@ -163,8 +148,8 @@ function FeatureWorkspaceContent({
 
   // Compare models
   const [comparisons, setComparisons] = useState<Comparison[]>([])
-  const [comparisonPrompt, setComparisonPrompt] = useState("Explain a safe canary deployment strategy for a production API.")
-  const [comparisonSystem, setComparisonSystem] = useState("You are a senior platform engineer. Be concise and concrete.")
+  const [comparisonPrompt, setComparisonPrompt] = useState("")
+  const [comparisonSystem, setComparisonSystem] = useState("You are a helpful assistant. Be concise and concrete.")
   const configuredProviders = useMemo(() => providers.filter((provider) => provider.configured), [providers])
   // null until edited, so the starting rows follow whichever providers are configured.
   const [editedTargets, setEditedTargets] = useState<ComparisonTarget[] | null>(null)
@@ -181,9 +166,6 @@ function FeatureWorkspaceContent({
   const [promptSearch, setPromptSearch] = useState("")
   const [selectedCategory, setSelectedCategory] = useState("all")
 
-  // Cost analytics
-  const [analytics, setAnalytics] = useState<CostAnalytics | null>(null)
-
   // Evaluations
   const [evaluations, setEvaluations] = useState<Evaluation[]>([])
   const [evaluationTitle, setEvaluationTitle] = useState("Response evaluation")
@@ -193,7 +175,7 @@ function FeatureWorkspaceContent({
 
   // Exports
   const [exportConversationId, setExportConversationId] = useState("")
-  const [exportFormat, setExportFormat] = useState("markdown")
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("markdown")
 
   async function loadComparisons() {
     const data = await requestJson<Comparison[]>("/api/comparisons")
@@ -203,10 +185,6 @@ function FeatureWorkspaceContent({
   async function loadPrompts() {
     const data = await requestJson<PromptTemplate[]>("/api/prompts")
     setPrompts(data)
-  }
-
-  async function loadAnalytics() {
-    setAnalytics(await requestJson<CostAnalytics>("/api/analytics/costs"))
   }
 
   async function loadEvaluations() {
@@ -219,7 +197,6 @@ function FeatureWorkspaceContent({
       try {
         if (view === "Compare models") await loadComparisons()
         if (view === "Prompt library") await loadPrompts()
-        if (view === "Cost analytics") await loadAnalytics()
         if (view === "Evaluations") await loadEvaluations()
       } catch (error) {
         setNotice(errorText(error))
@@ -419,15 +396,7 @@ function FeatureWorkspaceContent({
     }
     setIsLoading(true)
     try {
-      const response = await apiFetch(`/api/exports/conversations/${exportConversationId}?format=${exportFormat}`)
-      if (!response.ok) throw new Error("The selected run could not be exported.")
-      const blob = await response.blob()
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement("a")
-      link.href = url
-      link.download = `promptdeck-export.${exportFormat === "markdown" ? "md" : exportFormat}`
-      link.click()
-      URL.revokeObjectURL(url)
+      await downloadRun(exportConversationId, exportFormat)
       setNotice("Download started.")
     } catch (error) {
       setNotice(errorText(error))
@@ -463,11 +432,6 @@ function FeatureWorkspaceContent({
             title: "Prompt library",
             description: "Save prompts you reuse. Every edit is kept, so you can go back to any version.",
           }
-        : view === "Cost analytics"
-          ? {
-              title: "Cost analytics",
-              description: "What your runs, comparisons and test suites have used so far.",
-            }
           : view === "Evaluations"
             ? {
                 title: "Evaluations",
@@ -493,7 +457,6 @@ function FeatureWorkspaceContent({
               onPress={() => {
                 if (view === "Compare models") void loadComparisons()
                 if (view === "Prompt library") void loadPrompts()
-                if (view === "Cost analytics") void loadAnalytics()
                 if (view === "Evaluations") void loadEvaluations()
               }}
               variant="outline"
@@ -508,20 +471,19 @@ function FeatureWorkspaceContent({
 
         {/* COMPARE MODELS */}
         {view === "Compare models" && (
-          <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 xl:grid-cols-[360px_minmax(0,1fr)]">
+          <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-8">
             <form onSubmit={submitComparison} className="space-y-4">
               <Card className="border">
-                <CardHeader className="border-b">
-                  <CardTitle>New comparison</CardTitle>
-                  <CardDescription>Pick two to five models. They can come from the same provider.</CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
+                <CardContent className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-2">
+                  <div className="space-y-4">
                   <label className="block text-sm font-medium">
                     Prompt
                     <Textarea
                       value={comparisonPrompt}
                       onChange={(event) => setComparisonPrompt(event.target.value)}
-                      className="mt-2 h-28 resize-none"
+                      placeholder="Write the prompt every model should answer"
+                      required
+                      className="mt-2 h-36 resize-none"
                     />
                   </label>
                   <label className="block text-sm font-medium">
@@ -532,7 +494,8 @@ function FeatureWorkspaceContent({
                       className="mt-2 h-20 resize-none"
                     />
                   </label>
-                  <div>
+                  </div>
+                  <div className="flex flex-col">
                     <div className="flex items-center justify-between">
                       <p className="text-sm font-medium">
                         Models <span className="text-muted-foreground">({targets.length}/5)</span>
@@ -582,10 +545,10 @@ function FeatureWorkspaceContent({
                         </p>
                       )}
                     </div>
+                    <Button type="submit" className="mt-4 self-end" isDisabled={isLoading || targets.length < 2 || !comparisonPrompt.trim()}>
+                      <GitCompare /> {isLoading ? "Waiting for every model…" : `Compare ${targets.length || ""} models`}
+                    </Button>
                   </div>
-                  <Button type="submit" className="w-full" isDisabled={isLoading || targets.length < 2}>
-                    <GitCompare /> {isLoading ? "Comparing…" : "Compare"}
-                  </Button>
                 </CardContent>
               </Card>
             </form>
@@ -624,7 +587,7 @@ function FeatureWorkspaceContent({
                         </div>
                         <CardDescription className="line-clamp-2">{comparison.prompt}</CardDescription>
                       </CardHeader>
-                      <CardContent className="grid grid-cols-[minmax(0,1fr)] gap-3 lg:grid-cols-2">
+                      <CardContent className={`grid grid-cols-[minmax(0,1fr)] gap-3 lg:grid-cols-2 ${comparison.results.length === 3 || comparison.results.length > 4 ? "xl:grid-cols-3" : ""}`}>
                         {comparison.results.map((result) => {
                           const isFastest = minLatency !== null && result.latency_ms === minLatency && completedResults.length > 1
                           const isLowestCost =
@@ -651,7 +614,7 @@ function FeatureWorkspaceContent({
                                     {result.status === "error" && <Badge variant="destructive">Failed</Badge>}
                                   </div>
                                 </div>
-                                <div className="mt-3 max-h-96 overflow-y-auto pr-1">
+                                <div className="mt-3 max-h-[28rem] overflow-y-auto pr-1">
                                   {result.error ? (
                                     <p className="text-sm break-words text-destructive">{result.error}</p>
                                   ) : (
@@ -905,96 +868,6 @@ function FeatureWorkspaceContent({
           </div>
         )}
 
-        {/* COST ANALYTICS */}
-        {view === "Cost analytics" && (
-          <div className="mt-6">
-            {analytics ? (
-              <>
-                <div className="grid gap-px overflow-hidden rounded-xl border bg-border sm:grid-cols-3">
-                  <div className="bg-card p-5">
-                    <p className="text-[13px] text-muted-foreground">Runs</p>
-                    <p className="mt-2 text-2xl font-semibold tabular-nums">{analytics.total_runs}</p>
-                  </div>
-                  <div className="bg-card p-5">
-                    <p className="text-[13px] text-muted-foreground">Tokens</p>
-                    <p className="mt-2 text-2xl font-semibold tabular-nums">{formatTokens(analytics.total_tokens)}</p>
-                  </div>
-                  <div className="bg-card p-5">
-                    <p className="text-[13px] text-muted-foreground">Estimated cost</p>
-                    <p className="mt-2 text-2xl font-semibold tabular-nums">{formatCost(analytics.total_cost_usd)}</p>
-                  </div>
-                </div>
-
-                <Card className="mt-6 border">
-                  <CardHeader className="border-b">
-                    <CardTitle>Usage by model</CardTitle>
-                    <CardDescription>
-                      Costs are estimated from published prices and stay blank for local or unpriced models.
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="-mt-5 -mb-5 overflow-x-auto p-0">
-                    <table className="w-full min-w-[640px] text-left text-sm">
-                      <thead className="border-b bg-muted text-[13px] text-muted-foreground">
-                        <tr>
-                          <th className="p-3">Model</th>
-                          <th className="p-3 text-right">Runs</th>
-                          <th className="p-3 text-right">Tokens</th>
-                          <th className="p-3 text-right">Share of tokens</th>
-                          <th className="p-3 text-right">Average time</th>
-                          <th className="p-3 text-right">Cost</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {analytics.by_model.map((item) => {
-                          const percentage = analytics.total_tokens > 0
-                            ? Math.round((item.tokens / analytics.total_tokens) * 100)
-                            : 0
-                          return (
-                            <tr key={`${item.provider}-${item.model}`} className="border-b last:border-0">
-                              <td className="p-3">
-                                <span className="font-medium">{item.provider}</span>{" "}
-                                <span className="font-mono text-muted-foreground">/ {item.model}</span>
-                              </td>
-                              <td className="p-3 text-right tabular-nums">{item.runs}</td>
-                              <td className="p-3 text-right tabular-nums">{formatTokens(item.tokens)}</td>
-                              <td className="p-3 text-right">
-                                <div className="flex items-center justify-end gap-2">
-                                  <div className="h-1.5 w-16 overflow-hidden rounded-full bg-secondary">
-                                    <div
-                                      className="h-full bg-primary"
-                                      style={{ width: `${Math.min(100, percentage)}%` }}
-                                    />
-                                  </div>
-                                  <span className="font-mono text-[13px] text-muted-foreground">{percentage}%</span>
-                                </div>
-                              </td>
-                              <td className="p-3 text-right tabular-nums">
-                                {(item.average_latency_ms / 1000).toFixed(1)}s
-                              </td>
-                              <td className="p-3 text-right tabular-nums">{formatCost(item.total_cost_usd)}</td>
-                            </tr>
-                          )
-                        })}
-                      </tbody>
-                    </table>
-                    {!analytics.by_model.length && (
-                      <p className="p-8 text-center text-sm text-muted-foreground">
-                        Run a prompt or comparison to populate cost analytics.
-                      </p>
-                    )}
-                  </CardContent>
-                </Card>
-              </>
-            ) : (
-              <Card className="border">
-                <CardContent className="py-10 text-center text-sm text-muted-foreground">
-                  Loading analytics…
-                </CardContent>
-              </Card>
-            )}
-          </div>
-        )}
-
         {/* EVALUATIONS */}
         {view === "Evaluations" && (
           <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[390px_minmax(0,1fr)]">
@@ -1139,7 +1012,7 @@ function FeatureWorkspaceContent({
                   Format
                   <select
                     value={exportFormat}
-                    onChange={(event) => setExportFormat(event.target.value)}
+                    onChange={(event) => setExportFormat(event.target.value as ExportFormat)}
                     className="field-select mt-2"
                   >
                     <option value="markdown">Markdown (.md)</option>
@@ -1183,5 +1056,6 @@ export function FeatureWorkspace(props: {
       />
     )
   }
+  if (props.view === "Cost analytics") return <AnalyticsView />
   return <FeatureWorkspaceContent {...props} />
 }

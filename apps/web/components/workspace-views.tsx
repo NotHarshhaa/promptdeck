@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { Check, Copy, ExternalLink, RefreshCw, Search, Trash2 } from "lucide-react"
+import { Check, Copy, Download, ExternalLink, Pencil, Pin, RefreshCw, Search, Trash2 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -43,6 +43,9 @@ export function RunHistoryView({
   onRefresh,
   onOpen,
   onDelete,
+  onRename,
+  onPin,
+  onExport,
 }: {
   conversations: Conversation[]
   summary: MetricsSummary
@@ -50,6 +53,9 @@ export function RunHistoryView({
   onRefresh: () => void
   onOpen: (id: string) => void
   onDelete: (id: string) => void
+  onRename: (conversation: Conversation) => void
+  onPin: (conversation: Conversation) => void
+  onExport: (id: string) => void
 }) {
   const [search, setSearch] = useState("")
   const query = search.trim().toLowerCase()
@@ -62,7 +68,7 @@ export function RunHistoryView({
   ]
 
   return (
-    <ViewShell title="Run history" description="Your 50 most recent conversations. Open one to read it or keep going." onRefresh={onRefresh} isRefreshing={isRefreshing}>
+    <ViewShell title="Run history" description="Pinned runs first, then the most recent, up to 50. Open one to read it or keep going." onRefresh={onRefresh} isRefreshing={isRefreshing}>
       <dl className="mt-7 grid grid-cols-2 gap-px overflow-hidden rounded-xl border bg-border md:grid-cols-4">
         {stats.map(([label, value]) => (
           <div key={label} className="flex flex-col-reverse justify-end bg-card p-5">
@@ -78,11 +84,27 @@ export function RunHistoryView({
       {visible.length ? (
         <ul className="mt-4 divide-y overflow-hidden rounded-xl border">
           {visible.map((conversation) => (
-            <li key={conversation.id} className="flex items-center gap-2 bg-card pr-3 transition-colors hover:bg-muted">
+            <li key={conversation.id} className="flex items-center gap-1 bg-card pr-3 transition-colors hover:bg-muted">
               <button onClick={() => onOpen(conversation.id)} className="min-w-0 flex-1 px-5 py-3.5 text-left outline-none focus-visible:bg-accent">
                 <span className="block truncate font-medium">{conversation.title}</span>
                 <span className="block text-[13px] text-muted-foreground">{formatDate(conversation.updated_at)}</span>
               </button>
+              <Button
+                onPress={() => onPin(conversation)}
+                variant="ghost"
+                size="icon-sm"
+                className={conversation.pinned ? "text-primary" : "text-muted-foreground"}
+                aria-pressed={conversation.pinned}
+                aria-label={`Pin ${conversation.title}`}
+              >
+                <Pin className={conversation.pinned ? "fill-current" : ""} />
+              </Button>
+              <Button onPress={() => onRename(conversation)} variant="ghost" size="icon-sm" className="text-muted-foreground max-sm:hidden" aria-label={`Rename ${conversation.title}`}>
+                <Pencil />
+              </Button>
+              <Button onPress={() => onExport(conversation.id)} variant="ghost" size="icon-sm" className="text-muted-foreground max-sm:hidden" aria-label={`Download ${conversation.title}`}>
+                <Download />
+              </Button>
               <Button onPress={() => onDelete(conversation.id)} variant="ghost" size="icon-sm" className="text-muted-foreground hover:text-destructive" aria-label={`Delete ${conversation.title}`}>
                 <Trash2 />
               </Button>
