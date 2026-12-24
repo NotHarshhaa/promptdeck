@@ -3,34 +3,31 @@
 import { type FormEvent, useEffect, useMemo, useState } from "react"
 import {
   Check,
-  CheckCircle2,
   Copy,
   Download,
   GitCompare,
-  ListChecks,
   Plus,
   RefreshCw,
-  RotateCcw,
-  Save,
   SendHorizontal,
   Trash2,
   Zap,
-  XCircle,
 } from "lucide-react"
 
 import { AnalyticsView } from "@/components/analytics-view"
+import { Evaluations } from "@/components/evaluations"
 import { MarkdownMessage } from "@/components/markdown-message"
 import { ModelPicker, ProviderSelect } from "@/components/model-picker"
-import { QualityWorkspace, type QualityView } from "@/components/quality-workspace"
+import { PromptLibrary } from "@/components/prompt-library"
+import { SafetyChecks } from "@/components/safety-checks"
+import { TestSuites } from "@/components/test-suites"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip"
 import { downloadRun, errorText, type ExportFormat, type Provider, requestJson } from "@/lib/api"
 
-export type FeatureView = "Compare models" | "Prompt library" | "Cost analytics" | "Evaluations" | "Exports" | QualityView
+export type FeatureView = "Compare models" | "Prompt library" | "Cost analytics" | "Evaluations" | "Exports" | "Test suites" | "Safety checks"
 
 type Conversation = { id: string; title: string; updated_at: string }
 type ComparisonTarget = { key: number; provider: string; model: string }
@@ -55,70 +52,6 @@ type Comparison = {
   system_prompt: string
   created_at: string
   results: ComparisonResult[]
-}
-
-type PromptRevision = {
-  id: string
-  version: number
-  content: string
-  system_prompt: string
-  change_note?: string | null
-  created_at: string
-}
-
-type PromptTemplate = {
-  id: string
-  title: string
-  description: string
-  category: string
-  tags: string[]
-  content: string
-  system_prompt: string
-  latest_version: number
-  updated_at: string
-  revisions: PromptRevision[]
-}
-
-type EvaluationResult = {
-  id: string
-  assertion_type: string
-  expected: string | null
-  passed: boolean
-  detail: string
-}
-
-type Evaluation = {
-  id: string
-  title: string
-  passed: boolean
-  created_at: string
-  results: EvaluationResult[]
-}
-
-type PromptDraft = {
-  title: string
-  description: string
-  category: string
-  tags: string
-  content: string
-  system_prompt: string
-}
-
-const assertionLabels: Record<string, string> = {
-  contains: "Contains text",
-  not_contains: "Does not contain",
-  equals: "Equals",
-  json_valid: "Valid JSON",
-  max_length: "Maximum length",
-}
-
-const blankDraft: PromptDraft = {
-  title: "",
-  description: "",
-  category: "General",
-  tags: "",
-  content: "",
-  system_prompt: "You are a helpful assistant.",
 }
 
 function formatCost(value: number | null) {
@@ -159,20 +92,6 @@ function FeatureWorkspaceContent({
     return [0, 1].map((key) => ({ key, provider: (configuredProviders[key] ?? configuredProviders[0]).id, model: "" }))
   }, [editedTargets, configuredProviders])
 
-  // Prompt library
-  const [prompts, setPrompts] = useState<PromptTemplate[]>([])
-  const [selectedPrompt, setSelectedPrompt] = useState<PromptTemplate | null>(null)
-  const [draft, setDraft] = useState<PromptDraft>(blankDraft)
-  const [promptSearch, setPromptSearch] = useState("")
-  const [selectedCategory, setSelectedCategory] = useState("all")
-
-  // Evaluations
-  const [evaluations, setEvaluations] = useState<Evaluation[]>([])
-  const [evaluationTitle, setEvaluationTitle] = useState("Response evaluation")
-  const [evaluationOutput, setEvaluationOutput] = useState("")
-  const [assertionType, setAssertionType] = useState("contains")
-  const [assertionValue, setAssertionValue] = useState("")
-
   // Exports
   const [exportConversationId, setExportConversationId] = useState("")
   const [exportFormat, setExportFormat] = useState<ExportFormat>("markdown")
@@ -182,22 +101,11 @@ function FeatureWorkspaceContent({
     setComparisons(data)
   }
 
-  async function loadPrompts() {
-    const data = await requestJson<PromptTemplate[]>("/api/prompts")
-    setPrompts(data)
-  }
-
-  async function loadEvaluations() {
-    setEvaluations(await requestJson<Evaluation[]>("/api/evaluations"))
-  }
-
   useEffect(() => {
     const load = async () => {
       setNotice(null)
       try {
         if (view === "Compare models") await loadComparisons()
-        if (view === "Prompt library") await loadPrompts()
-        if (view === "Evaluations") await loadEvaluations()
       } catch (error) {
         setNotice(errorText(error))
       }
@@ -260,135 +168,6 @@ function FeatureWorkspaceContent({
     }
   }
 
-  async function selectPrompt(id: string) {
-    try {
-      const prompt = await requestJson<PromptTemplate>(`/api/prompts/${id}`)
-      setSelectedPrompt(prompt)
-      setDraft({
-        title: prompt.title,
-        description: prompt.description,
-        category: prompt.category,
-        tags: prompt.tags.join(", "),
-        content: prompt.content,
-        system_prompt: prompt.system_prompt,
-      })
-    } catch (error) {
-      setNotice(errorText(error))
-    }
-  }
-
-  function newPrompt() {
-    setSelectedPrompt(null)
-    setDraft(blankDraft)
-    setNotice(null)
-  }
-
-  async function savePrompt(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    setIsLoading(true)
-    setNotice(null)
-    const body = {
-      title: draft.title,
-      description: draft.description,
-      category: draft.category,
-      tags: draft.tags
-        .split(",")
-        .map((tag) => tag.trim())
-        .filter(Boolean),
-      content: draft.content,
-      system_prompt: draft.system_prompt,
-      change_note: selectedPrompt ? "Edited in workspace" : "Initial version",
-    }
-    try {
-      const saved = await requestJson<PromptTemplate>(
-        selectedPrompt ? `/api/prompts/${selectedPrompt.id}` : "/api/prompts",
-        {
-          method: selectedPrompt ? "PUT" : "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        }
-      )
-      setSelectedPrompt(saved)
-      setPrompts((current) => [saved, ...current.filter((item) => item.id !== saved.id)])
-      setNotice(`Saved ${saved.title} as version ${saved.latest_version}.`)
-    } catch (error) {
-      setNotice(errorText(error))
-    } finally {
-      setIsLoading(false)
-    }
-  }
-
-  async function deletePrompt(id: string) {
-    try {
-      await requestJson(`/api/prompts/${id}`, { method: "DELETE" })
-      setPrompts((current) => current.filter((item) => item.id !== id))
-      if (selectedPrompt?.id === id) {
-        newPrompt()
-      }
-      setNotice("Prompt template deleted.")
-    } catch (error) {
-      setNotice(errorText(error))
-    }
-  }
-
-  async function restoreRevision(version: number) {
-    if (!selectedPrompt) return
-    setIsLoading(true)
-    try {
-      const restored = await requestJson<PromptTemplate>(
-        `/api/prompts/${selectedPrompt.id}/revisions/${version}/restore`,
-        { method: "POST" }
-      )
-      setSelectedPrompt(restored)
-      setDraft({
-        title: restored.title,
-        description: restored.description,
-        category: restored.category,
-        tags: restored.tags.join(", "),
-        content: restored.content,
-        system_prompt: restored.system_prompt,
-      })
-      setPrompts((current) => [restored, ...current.filter((item) => item.id !== restored.id)])
-      setNotice(`Restored version ${version} into new version ${restored.latest_version}.`)
-    } catch (error) {
-      setNotice(errorText(error))
-    } finally {
-      setIsLoading(false)
-    }
-  }
-
-  async function submitEvaluation(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    setIsLoading(true)
-    setNotice(null)
-    try {
-      const result = await requestJson<Evaluation>("/api/evaluations", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: evaluationTitle,
-          output: evaluationOutput,
-          assertions: [{ type: assertionType, value: assertionType === "json_valid" ? null : assertionValue }],
-        }),
-      })
-      setEvaluations((current) => [result, ...current])
-    } catch (error) {
-      setNotice(errorText(error))
-    } finally {
-      setIsLoading(false)
-    }
-  }
-
-  async function deleteEvaluation(id: string) {
-    try {
-      await requestJson(`/api/evaluations/${id}`, { method: "DELETE" })
-      setEvaluations((current) => current.filter((item) => item.id !== id))
-      setNotice("Evaluation record deleted.")
-    } catch (error) {
-      setNotice(errorText(error))
-    }
-  }
-
   async function exportConversation() {
     if (!exportConversationId) {
       setNotice("Choose a saved run to export.")
@@ -405,42 +184,16 @@ function FeatureWorkspaceContent({
     }
   }
 
-  const promptCategories = useMemo(() => {
-    const set = new Set(prompts.map((p) => p.category).filter(Boolean))
-    return ["all", ...Array.from(set)]
-  }, [prompts])
-
-  const filteredPrompts = useMemo(() => {
-    return prompts.filter((prompt) => {
-      const matchesSearch =
-        !promptSearch.trim() ||
-        prompt.title.toLowerCase().includes(promptSearch.toLowerCase()) ||
-        prompt.tags.some((t) => t.toLowerCase().includes(promptSearch.toLowerCase()))
-      const matchesCategory = selectedCategory === "all" || prompt.category === selectedCategory
-      return matchesSearch && matchesCategory
-    })
-  }, [prompts, promptSearch, selectedCategory])
-
   const header =
     view === "Compare models"
       ? {
           title: "Compare models",
           description: "Send one prompt to several models and read the replies side by side.",
         }
-      : view === "Prompt library"
-        ? {
-            title: "Prompt library",
-            description: "Save prompts you reuse. Every edit is kept, so you can go back to any version.",
-          }
-          : view === "Evaluations"
-            ? {
-                title: "Evaluations",
-                description: "Check a reply against a rule, such as valid JSON or required text, and keep the result.",
-              }
-            : {
-                title: "Exports",
-                description: "Download a conversation with its response times, tokens and costs.",
-              }
+      : {
+          title: "Exports",
+          description: "Download a conversation with its response times, tokens and costs.",
+        }
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 lg:py-9">
@@ -452,13 +205,9 @@ function FeatureWorkspaceContent({
             </div>
             <p className="mt-1.5 max-w-2xl text-muted-foreground">{header.description}</p>
           </div>
-          {view !== "Exports" && (
+          {view === "Compare models" && (
             <Button
-              onPress={() => {
-                if (view === "Compare models") void loadComparisons()
-                if (view === "Prompt library") void loadPrompts()
-                if (view === "Evaluations") void loadEvaluations()
-              }}
+              onPress={() => void loadComparisons()}
               variant="outline"
               size="sm"
               isDisabled={isLoading}
@@ -675,313 +424,6 @@ function FeatureWorkspaceContent({
           </div>
         )}
 
-        {/* PROMPT LIBRARY */}
-        {view === "Prompt library" && (
-          <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 xl:grid-cols-[280px_minmax(0,1fr)_240px]">
-            <div>
-              <Button onPress={newPrompt} size="sm" className="w-full">
-                <Plus /> New template
-              </Button>
-              <div className="mt-3 space-y-2">
-                <Input
-                  value={promptSearch}
-                  onChange={(e) => setPromptSearch(e.target.value)}
-                  placeholder="Filter templates…"
-                  aria-label="Search prompt templates"
-                />
-                {promptCategories.length > 2 && (
-                  <div className="flex flex-wrap gap-1">
-                    {promptCategories.map((cat) => (
-                      <button
-                        key={cat}
-                        onClick={() => setSelectedCategory(cat)}
-                        className={`rounded-full border px-3 py-0.5 text-[13px] transition-colors ${
-                          selectedCategory === cat ? "border-foreground bg-muted font-medium" : "text-muted-foreground"
-                        }`}
-                      >
-                        {cat === "all" ? "All" : cat}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="mt-3 space-y-2">
-                {filteredPrompts.length ? (
-                  filteredPrompts.map((prompt) => (
-                    <div
-                      key={prompt.id}
-                      className={`group flex items-center justify-between gap-1 rounded-lg border bg-card p-3 transition-colors ${
-                        selectedPrompt?.id === prompt.id ? "border-primary bg-accent" : "hover:border-input hover:bg-muted"
-                      }`}
-                    >
-                      <button
-                        onClick={() => void selectPrompt(prompt.id)}
-                        className="min-w-0 flex-1 text-left"
-                      >
-                        <p className="truncate text-sm font-medium">{prompt.title}</p>
-                        <p className="mt-1 text-[13px] text-muted-foreground">
-                          {prompt.category} · v{prompt.latest_version}
-                        </p>
-                      </button>
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        className="group-hover:opacity-100 focus-visible:opacity-100 lg:opacity-0 hover:text-destructive"
-                        onPress={() => void deletePrompt(prompt.id)}
-                        aria-label={`Delete ${prompt.title}`}
-                      >
-                        <Trash2 className="size-3" />
-                      </Button>
-                    </div>
-                  ))
-                ) : (
-                  <p className="border rounded-lg border-dashed p-4 text-sm text-muted-foreground">
-                    {promptSearch ? "No matching templates." : "Save a template to build your library."}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <form onSubmit={savePrompt}>
-              <Card className="border">
-                <CardHeader className="border-b">
-                  <div className="flex items-center justify-between gap-3">
-                    <CardTitle>{selectedPrompt ? "Edit template" : "New template"}</CardTitle>
-                    {selectedPrompt && <Badge variant="outline">v{selectedPrompt.latest_version}</Badge>}
-                  </div>
-                  <CardDescription>Changing the prompt or system instruction saves a new version.</CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <label className="text-sm font-medium">
-                      Name
-                      <Input
-                        value={draft.title}
-                        onChange={(event) => setDraft({ ...draft, title: event.target.value })}
-                        className="mt-2"
-                        required
-                      />
-                    </label>
-                    <label className="text-sm font-medium">
-                      Category
-                      <Input
-                        value={draft.category}
-                        onChange={(event) => setDraft({ ...draft, category: event.target.value })}
-                        className="mt-2"
-                        required
-                      />
-                    </label>
-                  </div>
-                  <label className="block text-sm font-medium">
-                    Description
-                    <Input
-                      value={draft.description}
-                      onChange={(event) => setDraft({ ...draft, description: event.target.value })}
-                      className="mt-2"
-                    />
-                  </label>
-                  <label className="block text-sm font-medium">
-                    Tags <span className="text-muted-foreground">(comma separated)</span>
-                    <Input
-                      value={draft.tags}
-                      onChange={(event) => setDraft({ ...draft, tags: event.target.value })}
-                      className="mt-2"
-                      placeholder="kubernetes, deployment"
-                    />
-                  </label>
-                  <label className="block text-sm font-medium">
-                    Prompt
-                    <Textarea
-                      value={draft.content}
-                      onChange={(event) => setDraft({ ...draft, content: event.target.value })}
-                      className="mt-2 h-40 resize-y font-mono text-sm"
-                      required
-                    />
-                  </label>
-                  <label className="block text-sm font-medium">
-                    System instruction
-                    <Textarea
-                      value={draft.system_prompt}
-                      onChange={(event) => setDraft({ ...draft, system_prompt: event.target.value })}
-                      className="mt-2 h-24 resize-y font-mono text-sm"
-                    />
-                  </label>
-                  <div className="flex flex-wrap gap-2">
-                    <Button type="submit" isDisabled={isLoading}>
-                      <Save /> {isLoading ? "Saving…" : "Save version"}
-                    </Button>
-                    {selectedPrompt && (
-                      <>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          onPress={() => onUsePrompt(draft.content, draft.system_prompt)}
-                        >
-                          Use in playground
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          className="hover:text-destructive"
-                          onPress={() => void deletePrompt(selectedPrompt.id)}
-                        >
-                          <Trash2 className="size-3.5" /> Delete template
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                </CardContent>
-              </Card>
-            </form>
-
-            <div>
-              <p className="text-[13px] text-muted-foreground">Version history</p>
-              <div className="mt-3 space-y-2">
-                {selectedPrompt?.revisions.length ? (
-                  selectedPrompt.revisions.map((revision) => (
-                    <Card key={revision.id} size="sm" className="border">
-                      <CardContent>
-                        <div className="flex items-center justify-between gap-2">
-                          <p className="text-sm font-medium">Version {revision.version}</p>
-                          {revision.version !== selectedPrompt.latest_version && (
-                            <Button
-                              onPress={() => void restoreRevision(revision.version)}
-                              variant="ghost"
-                              size="sm"
-                              isDisabled={isLoading}
-                            >
-                              <RotateCcw /> Restore
-                            </Button>
-                          )}
-                        </div>
-                        <p className="mt-1 text-[13px] text-muted-foreground">
-                          {revision.change_note ?? "Saved revision"}
-                        </p>
-                      </CardContent>
-                    </Card>
-                  ))
-                ) : (
-                  <p className="text-sm text-muted-foreground">Choose a template to see its versions.</p>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* EVALUATIONS */}
-        {view === "Evaluations" && (
-          <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[390px_minmax(0,1fr)]">
-            <form onSubmit={submitEvaluation}>
-              <Card className="border">
-                <CardHeader className="border-b">
-                  <CardTitle>Evaluate a response</CardTitle>
-                  <CardDescription>Paste any reply and choose the rule it should meet.</CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <label className="block text-sm font-medium">
-                    Evaluation name
-                    <Input
-                      value={evaluationTitle}
-                      onChange={(event) => setEvaluationTitle(event.target.value)}
-                      className="mt-2"
-                    />
-                  </label>
-                  <label className="block text-sm font-medium">
-                    Reply to check
-                    <Textarea
-                      value={evaluationOutput}
-                      onChange={(event) => setEvaluationOutput(event.target.value)}
-                      className="mt-2 h-40 resize-y"
-                      required
-                    />
-                  </label>
-                  <div className="grid grid-cols-2 gap-3">
-                    <label className="text-sm font-medium">
-                      Rule
-                      <select
-                        value={assertionType}
-                        onChange={(event) => setAssertionType(event.target.value)}
-                        className="field-select mt-2"
-                      >
-                        <option value="contains">Contains text</option>
-                        <option value="not_contains">Does not contain</option>
-                        <option value="equals">Equals</option>
-                        <option value="json_valid">Valid JSON</option>
-                        <option value="max_length">Maximum length</option>
-                      </select>
-                    </label>
-                    {assertionType !== "json_valid" && (
-                      <label className="text-sm font-medium">
-                        Expected {assertionType === "max_length" ? "characters" : "value"}
-                        <Input
-                          value={assertionValue}
-                          onChange={(event) => setAssertionValue(event.target.value)}
-                          className="mt-2"
-                          required
-                        />
-                      </label>
-                    )}
-                  </div>
-                  <Button type="submit" className="w-full" isDisabled={isLoading}>
-                    <ListChecks /> {isLoading ? "Evaluating…" : "Run evaluation"}
-                  </Button>
-                </CardContent>
-              </Card>
-            </form>
-
-            <div className="space-y-3">
-              {evaluations.length ? (
-                evaluations.map((evaluation) => (
-                  <Card key={evaluation.id} className="border">
-                    <CardContent className="pt-4">
-                      <div className="flex items-center justify-between gap-3">
-                        <p className="text-sm font-medium">{evaluation.title}</p>
-                        <div className="flex items-center gap-2">
-                          <Badge variant={evaluation.passed ? "secondary" : "destructive"}>
-                            {evaluation.passed ? "Passed" : "Failed"}
-                          </Badge>
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            className="text-muted-foreground hover:text-destructive"
-                            onPress={() => void deleteEvaluation(evaluation.id)}
-                            aria-label="Delete evaluation"
-                          >
-                            <Trash2 className="size-3.5" />
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="mt-3 space-y-2">
-                        {evaluation.results.map((result) => (
-                          <div key={result.id} className="flex gap-2 text-sm">
-                            <span className={result.passed ? "text-success" : "text-destructive"}>
-                              {result.passed ? (
-                                <CheckCircle2 className="size-3.5" />
-                              ) : (
-                                <XCircle className="size-3.5" />
-                              )}
-                            </span>
-                            <div>
-                              <p className="font-medium">{assertionLabels[result.assertion_type] ?? result.assertion_type}</p>
-                              <p className="mt-0.5 text-muted-foreground">{result.detail}</p>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </CardContent>
-                  </Card>
-                ))
-              ) : (
-                <Card className="border">
-                  <CardContent className="py-12 text-center text-sm text-muted-foreground">
-                    Your evaluation results will appear here.
-                  </CardContent>
-                </Card>
-              )}
-            </div>
-          </div>
-        )}
-
         {/* EXPORTS */}
         {view === "Exports" && (
           <div className="mt-6 max-w-2xl">
@@ -1046,14 +488,12 @@ export function FeatureWorkspace(props: {
   onUsePrompt: (content: string, systemPrompt: string) => void
   onRefresh: () => Promise<void>
 }) {
-  if (props.view === "Test suites" || props.view === "Safety checks") {
+  if (props.view === "Prompt library") return <PromptLibrary onUsePrompt={props.onUsePrompt} />
+  if (props.view === "Test suites") return <TestSuites providers={props.providers} onRefresh={props.onRefresh} />
+  if (props.view === "Evaluations") return <Evaluations conversations={props.conversations} />
+  if (props.view === "Safety checks") {
     return (
-      <QualityWorkspace
-        view={props.view}
-        providers={props.providers}
-        onRefresh={props.onRefresh}
-        onUsePrompt={(content) => props.onUsePrompt(content, "You are a helpful assistant.")}
-      />
+      <SafetyChecks onUsePrompt={(content) => props.onUsePrompt(content, "You are a helpful assistant.")} />
     )
   }
   if (props.view === "Cost analytics") return <AnalyticsView />

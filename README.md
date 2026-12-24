@@ -170,10 +170,10 @@ pytest
 - 🚦 Daily, per-minute and per-run usage limits, plus an allowed-models list
 - 🌙 Dark/light mode, responsive UI
 - 🔀 Side-by-side model comparison with stored response, latency, token, and cost data
-- 📚 Reusable prompt library with categories, tags, immutable revisions, and rollback
+- 📚 Reusable prompt library with categories, tags, immutable revisions, a line-by-line comparison of versions, and rollback
 - 💰 Daily usage and cost trends, plus a breakdown by model, across runs, comparisons and test suites
-- 📝 Assertion-based response evaluations (contains, absence, exact match, JSON validity, and length)
-- 🧪 Reusable batch test suites with per-case assertions, persisted outcomes, and pass-rate gates
+- 📝 Response evaluations with several rules per check (contains, absence, exact match, JSON validity, and length)
+- 🧪 Editable test suites with several rules per case, and a grid of recent results by model
 - 👍 Human feedback controls for completed prompt runs
 - 🛡️ On-demand local scan that finds and redacts likely secrets and PII in a draft prompt
 - 📤 Conversation exports in Markdown, JSON, CSV, and HTML

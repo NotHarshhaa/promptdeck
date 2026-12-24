@@ -1219,6 +1219,14 @@ class TestSuiteCreate(BaseModel):
     cases: list[TestCaseCreate] = Field(min_length=1, max_length=25)
 
 
+class TestCaseUpdate(TestCaseCreate):
+    id: str | None = None
+
+
+class TestSuiteUpdate(TestSuiteCreate):
+    cases: list[TestCaseUpdate] = Field(min_length=1, max_length=25)
+
+
 class TestSuiteCase(TestCaseCreate):
     id: str
     suite_id: str
@@ -1350,6 +1358,10 @@ def initialize_quality_database() -> None:
             CREATE INDEX IF NOT EXISTS test_case_runs_suite_run_id ON test_case_runs(suite_run_id);
             """
         )
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(test_cases)")}
+        for column in ("position", "removed"):
+            if column not in columns:
+                connection.execute(f"ALTER TABLE test_cases ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
 
 def row_to_test_case(row: sqlite3.Row) -> TestSuiteCase:
@@ -1373,7 +1385,7 @@ def get_test_suite_record(suite_id: str, include_runs: bool = True) -> TestSuite
         suite_row = connection.execute("SELECT * FROM test_suites WHERE id = ?", (suite_id,)).fetchone()
         if suite_row is None:
             return None
-        case_rows = connection.execute("SELECT * FROM test_cases WHERE suite_id = ? ORDER BY created_at", (suite_id,)).fetchall()
+        case_rows = connection.execute("SELECT * FROM test_cases WHERE suite_id = ? AND removed = 0 ORDER BY position, created_at, rowid", (suite_id,)).fetchall()
         runs: list[TestSuiteRun] = []
         if include_runs:
             run_rows = connection.execute("SELECT * FROM test_suite_runs WHERE suite_id = ? AND mode = 'live' ORDER BY created_at DESC LIMIT 20", (suite_id,)).fetchall()
@@ -1467,13 +1479,18 @@ def list_test_suites() -> list[TestSuite]:
     return [suite for row in rows if (suite := get_test_suite_record(row["id"])) is not None]
 
 
+def insert_test_case(connection: sqlite3.Connection, suite_id: str, position: int, case: TestCaseCreate, timestamp: str) -> None:
+    assertions = json.dumps([assertion.model_dump() for assertion in case.assertions])
+    connection.execute("INSERT INTO test_cases (id, suite_id, name, input, assertions_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (str(uuid4()), suite_id, case.name.strip(), case.input, assertions, position, timestamp))
+
+
 @app.post("/api/test-suites", response_model=TestSuite, status_code=201, tags=["testing"])
 def create_test_suite(payload: TestSuiteCreate) -> TestSuite:
     suite_id, timestamp = str(uuid4()), now_string()
     with db_connection() as connection:
         connection.execute("INSERT INTO test_suites (id, title, description, prompt_template, system_prompt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (suite_id, payload.title.strip(), payload.description.strip(), payload.prompt_template, payload.system_prompt, timestamp, timestamp))
-        for case in payload.cases:
-            connection.execute("INSERT INTO test_cases (id, suite_id, name, input, assertions_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", (str(uuid4()), suite_id, case.name.strip(), case.input, json.dumps([assertion.model_dump() for assertion in case.assertions]), timestamp))
+        for position, case in enumerate(payload.cases):
+            insert_test_case(connection, suite_id, position, case, timestamp)
     suite = get_test_suite_record(suite_id)
     assert suite is not None
     return suite
@@ -1484,6 +1501,33 @@ def get_test_suite(suite_id: str) -> TestSuite:
     suite = get_test_suite_record(suite_id)
     if suite is None:
         raise HTTPException(status_code=404, detail="Test suite not found")
+    return suite
+
+
+@app.put("/api/test-suites/{suite_id}", response_model=TestSuite, tags=["testing"])
+def update_test_suite(suite_id: str, payload: TestSuiteUpdate) -> TestSuite:
+    """Save the suite as given. Past runs are kept.
+
+    A case whose input or checks change becomes a new case, so earlier results are never shown against rules they were
+    not judged by. Cases that are replaced or left out are hidden, not deleted, because past runs refer to them.
+    """
+    current = get_test_suite_record(suite_id, include_runs=False)
+    if current is None:
+        raise HTTPException(status_code=404, detail="Test suite not found")
+    existing = {case.id: case for case in current.cases}
+    timestamp = now_string()
+    with db_connection() as connection:
+        connection.execute("UPDATE test_suites SET title = ?, description = ?, prompt_template = ?, system_prompt = ?, updated_at = ? WHERE id = ?", (payload.title.strip(), payload.description.strip(), payload.prompt_template, payload.system_prompt, timestamp, suite_id))
+        for position, case in enumerate(payload.cases):
+            previous = existing.get(case.id) if case.id else None
+            if previous and previous.input == case.input and previous.assertions == case.assertions:
+                del existing[previous.id]
+                connection.execute("UPDATE test_cases SET name = ?, position = ? WHERE id = ?", (case.name.strip(), position, previous.id))
+            else:
+                insert_test_case(connection, suite_id, position, case, timestamp)
+        connection.executemany("UPDATE test_cases SET removed = 1 WHERE id = ?", [(case_id,) for case_id in existing])
+    suite = get_test_suite_record(suite_id)
+    assert suite is not None
     return suite
 
 
