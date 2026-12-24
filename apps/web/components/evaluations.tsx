@@ -20,9 +20,9 @@ function verdict(evaluation: Evaluation) {
   return total === 1 ? "Does not meet the rule" : `Meets ${passed} of ${total} rules`
 }
 
-export function Evaluations({ conversations }: { conversations: Pick<Conversation, "id" | "title">[] }) {
+export function Evaluations({ conversations, initialReply }: { conversations: Pick<Conversation, "id" | "title">[]; initialReply: string | null }) {
   const [evaluations, setEvaluations] = useState<Evaluation[] | null>(null)
-  const [output, setOutput] = useState("")
+  const [output, setOutput] = useState(initialReply ?? "")
   const [source, setSource] = useState<string | null>(null)
   const [rules, setRules] = useState<DraftRule[]>(() => [draftRule()])
   const [latest, setLatest] = useState<Evaluation | null>(null)

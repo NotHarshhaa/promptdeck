@@ -10,6 +10,8 @@ import { Textarea } from "@/components/ui/textarea"
 import { errorText, requestJson } from "@/lib/api"
 import { diffLines } from "@/lib/diff"
 import { formatDate } from "@/lib/format"
+import { blanksIn } from "@/lib/template"
+import { useUnsavedChanges } from "@/lib/unsaved"
 
 type Revision = { id: string; version: number; content: string; system_prompt: string; change_note?: string | null; created_at: string }
 type Prompt = {
@@ -36,10 +38,6 @@ function toDraft(prompt: Prompt): Draft {
 
 function splitTags(tags: string) {
   return tags.split(",").map((tag) => tag.trim()).filter(Boolean)
-}
-
-function variablesIn(text: string) {
-  return [...new Set(text.split(variable).filter((part) => variable.test(part)).map((part) => part.slice(2, -2).trim()))]
 }
 
 /** Prompt text with every {{name}} picked out. */
@@ -191,7 +189,8 @@ function PromptEditor({
   const baseline = saved ? toDraft(saved) : blank
   const isDirty = (Object.keys(blank) as (keyof Draft)[]).some((key) => draft[key] !== baseline[key])
   const makesVersion = saved !== null && (draft.content !== saved.content || draft.system_prompt !== saved.system_prompt)
-  const names = variablesIn(`${draft.system_prompt} ${draft.content}`)
+  const names = blanksIn(draft.system_prompt, draft.content)
+  useUnsavedChanges(isDirty)
   const set = (change: Partial<Draft>) => setDraft((current) => ({ ...current, ...change }))
 
   async function store(path: string, method: string, body?: object) {

@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field
 from starlette.responses import Response, StreamingResponse
 
@@ -100,6 +101,9 @@ class Message(BaseModel):
     content: str
     model: str | None = None
     created_at: datetime
+    # The run that wrote this reply and how it was rated. Filled in when a conversation is opened.
+    metrics: "RunMetric | None" = None
+    rating: Literal[-1, 1] | None = None
 
 
 class Conversation(BaseModel):
@@ -108,6 +112,9 @@ class Conversation(BaseModel):
     created_at: datetime
     updated_at: datetime
     pinned: bool = False
+    # Filled in by the list endpoint only.
+    models: list[str] = Field(default_factory=list)
+    total_tokens: int = 0
     messages: list[Message] = Field(default_factory=list)
 
 
@@ -558,7 +565,24 @@ def get_conversation_record(conversation_id: str, include_messages: bool = True)
         if include_messages:
             rows = connection.execute("SELECT id, role, content, model, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid", (conversation_id,)).fetchall()
             messages = [row_to_message(row) for row in rows]
+            attach_runs(connection, conversation_id, messages)
     return row_to_conversation(conversation_row, messages)
+
+
+def attach_runs(connection: sqlite3.Connection, conversation_id: str, messages: list[Message]) -> None:
+    """A run is recorded right after its reply, so a reply belongs to the first run by its model that follows it."""
+    rows = connection.execute("SELECT * FROM runs WHERE conversation_id = ? AND status != 'error' ORDER BY created_at, rowid", (conversation_id,)).fetchall()
+    runs = [row_to_run(row) for row in rows]
+    ratings = {
+        row["run_id"]: row["rating"]
+        for row in connection.execute(
+            "SELECT run_id, rating FROM run_feedback WHERE run_id IN (SELECT id FROM runs WHERE conversation_id = ?) ORDER BY created_at, rowid", (conversation_id,)
+        )
+    }
+    for message in messages:
+        if message.role == "assistant":
+            message.metrics = next((run for run in runs if run.model == message.model and run.created_at >= message.created_at), None)
+            message.rating = ratings.get(message.metrics.id) if message.metrics else None
 
 
 def persist_message(conversation_id: str, role: Literal["user", "assistant", "system"], content: str, model: str | None = None) -> Message:
@@ -904,10 +928,39 @@ def cost_analytics(
 
 
 @app.get("/api/conversations", response_model=list[Conversation], tags=["conversations"])
-def list_conversations() -> list[Conversation]:
+def list_conversations(
+    search: str = Query(default="", max_length=200),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> list[Conversation]:
+    """Pinned runs first, then the most recent. The search covers titles and what was said, not system instructions."""
+    pattern = "%" + re.sub(r"([\\%_])", r"\\\1", search.strip()) + "%"
     with db_connection() as connection:
-        rows = connection.execute("SELECT * FROM conversations ORDER BY pinned DESC, updated_at DESC LIMIT 50").fetchall()
-    return [row_to_conversation(row) for row in rows]
+        rows = connection.execute(
+            """
+            SELECT * FROM conversations
+            WHERE title LIKE ? ESCAPE '\\' OR EXISTS (
+              SELECT 1 FROM messages
+              WHERE messages.conversation_id = conversations.id AND role != 'system' AND content LIKE ? ESCAPE '\\'
+            )
+            ORDER BY pinned DESC, updated_at DESC, id LIMIT ? OFFSET ?
+            """,
+            (pattern, pattern, limit, offset),
+        ).fetchall()
+        conversations = [row_to_conversation(row) for row in rows]
+        placeholders = ",".join("?" for _ in conversations)
+        usage = connection.execute(
+            f"""
+            SELECT conversation_id, model, SUM(prompt_tokens + completion_tokens) AS tokens FROM runs
+            WHERE conversation_id IN ({placeholders}) GROUP BY conversation_id, model ORDER BY MIN(rowid)
+            """,
+            [conversation.id for conversation in conversations],
+        ).fetchall()
+    by_id = {conversation.id: conversation for conversation in conversations}
+    for row in usage:
+        by_id[row["conversation_id"]].models.append(row["model"])
+        by_id[row["conversation_id"]].total_tokens += row["tokens"] or 0
+    return conversations
 
 
 @app.post("/api/conversations", response_model=Conversation, status_code=201, tags=["conversations"])
@@ -1136,6 +1189,21 @@ def delete_evaluation(evaluation_id: str) -> Response:
     return Response(status_code=204)
 
 
+EXPORT_STYLES = """
+body{font:16px/1.65 system-ui,sans-serif;color:#21142a;max-width:720px;margin:48px auto;padding:0 20px}
+h1{font-size:28px;line-height:1.2}article{border-top:1px solid #e6dfe9;padding:20px 0;overflow-wrap:anywhere}
+article>h2:first-child{font-size:14px;color:#6b5a73;margin:0 0 8px}.typed{white-space:pre-wrap;margin:0}
+.user{background:#f9eef9;border:0;border-radius:12px;padding:16px 20px;margin:20px 0}
+pre{background:#f6f1f7;border-radius:8px;padding:14px;overflow-x:auto}code{font:14px/1.6 ui-monospace,monospace}
+table{border-collapse:collapse}th,td{border-bottom:1px solid #e6dfe9;padding:6px 12px;text-align:left}
+blockquote{margin:0;padding-left:16px;border-left:3px solid #e6dfe9;color:#6b5a73}a{color:#8a158f}
+"""
+
+# Replies are untrusted: raw HTML stays text, unsafe link types are refused, and images are left as links so that
+# opening an export never contacts an address the model chose.
+export_markdown = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"]).disable("image")
+
+
 @app.get("/api/exports/conversations/{conversation_id}", tags=["exports"])
 def export_conversation(conversation_id: str, format: Literal["json", "markdown", "csv", "html"] = "json") -> Response:
     conversation = get_conversation_record(conversation_id)
@@ -1148,7 +1216,7 @@ def export_conversation(conversation_id: str, format: Literal["json", "markdown"
     slug = re.sub(r"[^a-z0-9]+", "-", conversation.title.lower())[:48].strip("-")
     filename_base = f"promptdeck-{slug or 'conversation'}"
     if format == "json":
-        content = json.dumps({"conversation": conversation.model_dump(mode="json"), "runs": [run.model_dump(mode="json") for run in runs]}, indent=2)
+        content = json.dumps({"conversation": conversation.model_dump(mode="json", exclude={"models", "total_tokens"}), "runs": [run.model_dump(mode="json") for run in runs]}, indent=2)
         media_type, extension = "application/json", "json"
     elif format == "markdown":
         blocks = [f"# {conversation.title}", f"_Exported {now().strftime('%Y-%m-%d %H:%M UTC')}_"]
@@ -1165,8 +1233,15 @@ def export_conversation(conversation_id: str, format: Literal["json", "markdown"
         writer.writerows(["run", "", run.model, "", run.created_at.isoformat(), run.provider, run.latency_ms, run.prompt_tokens + run.completion_tokens, run.cost_usd if run.cost_usd is not None else ""] for run in runs)
         content, media_type, extension = stream.getvalue(), "text/csv", "csv"
     else:
-        messages_html = "".join(f"<article><h2>{html.escape(message.role.title())}{f' · {html.escape(message.model)}' if message.model else ''}</h2><pre>{html.escape(message.content)}</pre></article>" for message in conversation.messages)
-        content = f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>{html.escape(conversation.title)}</title><style>body{{font:16px/1.65 system-ui,sans-serif;color:#21142a;max-width:720px;margin:48px auto;padding:0 20px}}h1{{font-size:28px;line-height:1.2}}article{{border-top:1px solid #e6dfe9;padding:20px 0}}h2{{font-size:14px;color:#6b5a73;margin:0 0 8px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:0}}</style></head><body><h1>{html.escape(conversation.title)}</h1>{messages_html}</body></html>"
+        blocks = [
+            f"<article class='{message.role}'><h2>{html.escape(message.role.title())}{f' · {html.escape(message.model)}' if message.model else ''}</h2>"
+            # Prompts are shown as typed; only replies are written as Markdown.
+            + (export_markdown.render(message.content) if message.role == "assistant" else f"<p class='typed'>{html.escape(message.content)}</p>")
+            + "</article>"
+            for message in conversation.messages
+        ]
+        title = html.escape(conversation.title)
+        content = f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>{title}</title><style>{EXPORT_STYLES}</style></head><body><h1>{title}</h1>{''.join(blocks)}</body></html>"
         media_type, extension = "text/html", "html"
     return Response(content=content, media_type=f"{media_type}; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename_base}.{extension}"'})
 

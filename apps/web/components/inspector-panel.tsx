@@ -2,19 +2,20 @@
 
 import { useId } from "react"
 
-import { ModelPicker, ProviderSelect } from "@/components/model-picker"
+import { ModelPicker } from "@/components/model-picker"
+import { Segmented } from "@/components/ui/segmented"
 import { Slider } from "@/components/ui/slider"
 import { Textarea } from "@/components/ui/textarea"
 import type { Provider } from "@/lib/api"
 import { formatCost, formatLatency, formatTokens } from "@/lib/format"
+import { defaultPreferences } from "@/lib/preferences"
 import type { RunMetric, UsageToday } from "@/lib/workspace"
 
 export type InspectorProps = {
   providers: Provider[]
   provider: Provider | undefined
-  selectProvider: (id: string) => void
   model: string
-  setModel: (model: string) => void
+  onChooseModel: (providerId: string, model: string) => void
   temperature: number | null
   setTemperature: (value: number | null) => void
   maxTokens: number
@@ -45,9 +46,8 @@ function UsageBar({ label, used, limit }: { label: string; used: number; limit: 
 export function InspectorPanel({
   providers,
   provider,
-  selectProvider,
   model,
-  setModel,
+  onChooseModel,
   temperature,
   setTemperature,
   maxTokens,
@@ -70,38 +70,44 @@ export function InspectorPanel({
     <div className="space-y-6 p-5">
       <section className="space-y-2">
         <h2 className="text-sm font-semibold">Model</h2>
-        <ProviderSelect providers={providers} value={provider?.id ?? ""} onChange={selectProvider} />
-        <ModelPicker key={provider?.id} provider={provider} value={model} onChange={setModel} />
+        <ModelPicker providers={providers} provider={provider} model={model} onChange={onChooseModel} />
       </section>
 
       <section>
-        <label htmlFor={systemId} className="text-sm font-semibold">
-          System instruction
-        </label>
+        <div className="flex items-center justify-between gap-3 text-sm">
+          <label htmlFor={systemId} className="font-semibold">
+            System instruction
+          </label>
+          {systemPrompt !== defaultPreferences.systemPrompt && (
+            <button
+              type="button"
+              onClick={() => setSystemPrompt(defaultPreferences.systemPrompt)}
+              className="rounded text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              Reset
+            </button>
+          )}
+        </div>
         <Textarea
           id={systemId}
           value={systemPrompt}
           onChange={(event) => setSystemPrompt(event.target.value)}
-          className="mt-2 max-h-64 min-h-28 resize-none"
+          className="mt-2 max-h-80 min-h-32 resize-none"
         />
       </section>
 
       <section>
         <div className="flex items-center justify-between text-sm">
           <h2 className="font-semibold">Temperature</h2>
-          <span className="text-muted-foreground tabular-nums">
-            {temperature === null ? "Model default" : temperature.toFixed(1)}
-          </span>
+          {temperature !== null && <span className="text-muted-foreground tabular-nums">{temperature.toFixed(1)}</span>}
         </div>
-        <label className="mt-2 flex items-center gap-2 text-sm text-muted-foreground">
-          <input
-            type="checkbox"
-            className="size-4"
-            checked={temperature !== null}
-            onChange={(event) => setTemperature(event.target.checked ? 0.7 : null)}
-          />
-          Set a custom value
-        </label>
+        <Segmented
+          label="Temperature setting"
+          className="mt-2"
+          options={["Model default", "Custom"]}
+          value={temperature === null ? "Model default" : "Custom"}
+          onChange={(choice) => setTemperature(choice === "Custom" ? (temperature ?? 0.7) : null)}
+        />
         {temperature !== null && (
           <>
             <Slider
@@ -122,8 +128,8 @@ export function InspectorPanel({
 
       <section>
         <div className="flex items-center justify-between text-sm">
-          <h2 className="font-semibold">Maximum tokens</h2>
-          <span className="text-muted-foreground tabular-nums">{maxTokens.toLocaleString("en")}</span>
+          <h2 className="font-semibold">Longest reply</h2>
+          <span className="text-muted-foreground tabular-nums">{maxTokens.toLocaleString("en")} tokens</span>
         </div>
         {tokenCap > 1024 && (
           <Slider

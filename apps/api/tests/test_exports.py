@@ -29,3 +29,18 @@ def test_exports_work_for_any_title(title, filename):
     assert response.text.startswith(f"# {title}")
     # The site can only read the file name if the browser is told it may.
     assert "content-disposition" in response.headers["access-control-expose-headers"].lower()
+
+
+def test_web_page_export_formats_replies_safely():
+    run_id = save_run("Page")
+    reply = "**Bold** and `code`\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n<script>alert(1)</script>\n\n[bad](javascript:alert(1)) ![x](https://example.com/track.png)"
+    with main.db_connection() as connection:
+        for role, content in (("user", "**typed** <b>"), ("assistant", reply)):
+            connection.execute("INSERT INTO messages (id, conversation_id, role, content, model, created_at) VALUES (?, ?, ?, ?, ?, ?)", (str(main.uuid4()), run_id, role, content, None, main.now_string()))
+    page = client.get(f"/api/exports/conversations/{run_id}?format=html").text
+    assert "<strong>Bold</strong>" in page
+    assert "<table>" in page
+    assert "**typed** &lt;b&gt;" in page
+    assert "<script" not in page
+    assert "href=\"javascript" not in page
+    assert "<img" not in page

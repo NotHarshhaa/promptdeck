@@ -5,6 +5,7 @@ export type Preferences = {
   maxTokens: number
   systemPrompt: string
   isPanelOpen: boolean
+  isSidebarCollapsed: boolean
 }
 
 const KEY = "promptdeck-preferences"
@@ -16,12 +17,13 @@ export const defaultPreferences: Preferences = {
   maxTokens: 4096,
   systemPrompt: "You are a helpful assistant. Be direct and concrete.",
   isPanelOpen: true,
+  isSidebarCollapsed: false,
 }
 
 export function readPreferences(): Preferences {
   try {
     const saved = JSON.parse(window.localStorage.getItem(KEY) ?? "{}") as Partial<Record<keyof Preferences, unknown>>
-    const { providerId, model, temperature, maxTokens, systemPrompt, isPanelOpen } = saved
+    const { providerId, model, temperature, maxTokens, systemPrompt, isPanelOpen, isSidebarCollapsed } = saved
     return {
       providerId: typeof providerId === "string" ? providerId : null,
       model: typeof providerId === "string" && typeof model === "string" ? model : "",
@@ -29,6 +31,7 @@ export function readPreferences(): Preferences {
       maxTokens: typeof maxTokens === "number" ? maxTokens : defaultPreferences.maxTokens,
       systemPrompt: typeof systemPrompt === "string" ? systemPrompt : defaultPreferences.systemPrompt,
       isPanelOpen: isPanelOpen !== false,
+      isSidebarCollapsed: isSidebarCollapsed === true,
     }
   } catch {
     return defaultPreferences

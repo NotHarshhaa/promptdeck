@@ -2,28 +2,15 @@
 
 import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from "react"
 
+import { MessagePage } from "@/components/message-page"
 import { PromptDeckLogo } from "@/components/promptdeck-logo"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { type Access, ACCESS_CHANGED, errorText, getSession, signIn, signOut } from "@/lib/api"
 
-function Card({ children }: { children: ReactNode }) {
-  return (
-    <main className="grid min-h-dvh place-items-center bg-sidebar px-4 py-10">
-      <div className="relative w-full max-w-sm">
-        <span className="absolute inset-x-8 -top-6 h-20 rounded-2xl bg-[#db2777]/60" aria-hidden />
-        <span className="absolute inset-x-4 -top-3 h-20 rounded-2xl bg-[#a21caf]" aria-hidden />
-        <div className="relative rounded-2xl bg-card p-7">
-          <PromptDeckLogo className="size-11" gradientId="logo-sign-in" />
-          {children}
-        </div>
-      </div>
-    </main>
-  )
-}
-
 function SignInForm({ onSignedIn }: { onSignedIn: () => void }) {
   const [password, setPassword] = useState("")
+  const [isShown, setIsShown] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [isBusy, setIsBusy] = useState(false)
 
@@ -43,20 +30,25 @@ function SignInForm({ onSignedIn }: { onSignedIn: () => void }) {
 
   return (
     <form onSubmit={submit}>
-      <h1 className="mt-5 text-2xl font-semibold">Sign in to PromptDeck</h1>
-      <label htmlFor="password" className="mt-5 block text-sm font-medium">
-        Password
-      </label>
+      <p>Enter the password for this workspace.</p>
+      <div className="mt-7 flex items-center justify-between text-sm">
+        <label htmlFor="password" className="font-medium text-foreground">
+          Password
+        </label>
+        <button type="button" onClick={() => setIsShown(!isShown)} aria-pressed={isShown} className="rounded text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring">
+          {isShown ? "Hide" : "Show"}
+        </button>
+      </div>
       <Input
         id="password"
-        type="password"
+        type={isShown ? "text" : "password"}
         autoComplete="current-password"
         autoFocus
         value={password}
         onChange={(event) => setPassword(event.target.value)}
         aria-invalid={Boolean(error)}
         aria-describedby={error ? "password-error" : undefined}
-        className="mt-2 h-10"
+        className="mt-2 h-11 text-foreground"
       />
       {error && (
         <p id="password-error" role="alert" className="mt-2 text-sm text-destructive">
@@ -98,27 +90,26 @@ export function AuthGate({ children }: { children: (onSignOut?: () => void) => R
 
   if (access === null) {
     return (
-      <main className="grid min-h-dvh place-items-center bg-sidebar" role="status" aria-label="Loading PromptDeck">
+      <main className="grid min-h-dvh place-items-center bg-[#2b0a3a]" role="status" aria-label="Loading PromptDeck">
         <PromptDeckLogo className="size-14 animate-pulse" gradientId="logo-loading" />
       </main>
     )
   }
   if (access === "locked") {
     return (
-      <Card>
-        <h1 className="mt-5 text-2xl font-semibold">Set a password first</h1>
-        <p className="mt-3 text-sm leading-6 text-muted-foreground">{detail}</p>
-        <Button size="lg" className="mt-5 w-full" onPress={() => void check()}>
+      <MessagePage title="Set a password first">
+        <p>{detail}</p>
+        <Button size="lg" className="mt-6 w-full" onPress={() => void check()}>
           Check again
         </Button>
-      </Card>
+      </MessagePage>
     )
   }
   if (access === "sign_in") {
     return (
-      <Card>
+      <MessagePage title="Sign in">
         <SignInForm onSignedIn={() => setAccess("signed_in")} />
-      </Card>
+      </MessagePage>
     )
   }
   return children(
