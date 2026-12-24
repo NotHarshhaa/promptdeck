@@ -22,10 +22,26 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.responses import Response, StreamingResponse
 
+# Load .env before anything reads the environment, including CORS settings and LiteLLM.
+for env_directory in (Path.cwd(), *Path(__file__).resolve().parents):
+    load_dotenv(env_directory / ".env")
+
+from app.providers import (  # noqa: E402
+    PROVIDER_BY_ID,
+    PROVIDER_SPECS,
+    ModelDiscoveryError,
+    ProviderSpec,
+    RunUsage,
+    choose_default_model,
+    discover_models,
+    estimate_cost_usd,
+    stream_completion,
+)
+
 app = FastAPI(
     title="PromptDeck API",
-    version="0.3.0",
-    description="A local prompt engineering control plane with optional live provider execution.",
+    version="0.4.0",
+    description="A local prompt engineering control plane that runs prompts against live providers.",
 )
 
 cors_origins_env = os.getenv("CORS_ORIGINS", "")
@@ -44,58 +60,27 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for env_directory in (Path.cwd(), *Path(__file__).resolve().parents):
-    load_dotenv(env_directory / ".env")
-
 DB_PATH = Path(os.getenv("PROMPTDECK_DB_PATH", "./data/promptdeck.db"))
 
 
-@dataclass(frozen=True)
-class ProviderSpec:
-    id: str
-    name: str
-    model: str
-    live_model: str
-    color: str
-    env_key: str | None = None
-    api_base_env: str | None = None
-
-    def is_configured(self) -> bool:
-        if self.env_key:
-            return bool(os.getenv(self.env_key))
-        if self.api_base_env:
-            return bool(os.getenv(self.api_base_env))
-        return False
-
-
-PROVIDER_SPECS = (
-    ProviderSpec("openai", "OpenAI", "gpt-4o", "gpt-4o", "#5eead4", "OPENAI_API_KEY"),
-    ProviderSpec("anthropic", "Anthropic", "claude-3-5-sonnet", "anthropic/claude-3-5-sonnet-latest", "#f6ad7b", "ANTHROPIC_API_KEY"),
-    ProviderSpec("google", "Google AI", "gemini-1.5-pro", "gemini/gemini-1.5-pro", "#8ab4f8", "GEMINI_API_KEY"),
-    ProviderSpec("groq", "Groq", "llama-3.3-70b", "groq/llama-3.3-70b-versatile", "#fb7185", "GROQ_API_KEY"),
-    ProviderSpec("ollama", "Ollama", "llama3.2", "ollama/llama3.2", "#cbd5e1", api_base_env="OLLAMA_BASE_URL"),
-)
-PROVIDER_BY_ID = {provider.id: provider for provider in PROVIDER_SPECS}
-
-# USD per one million tokens. These are used only where a model's public price is known;
-# the API keeps unknown/local model costs as null instead of inventing a value.
-MODEL_PRICES: dict[str, tuple[float, float]] = {
-    "gpt-4o": (2.50, 10.00),
-    "claude-3-5-sonnet": (3.00, 15.00),
-    "gemini-1.5-pro": (3.50, 10.50),
-    "llama-3.3-70b": (0.59, 0.79),
-}
+# Bounds parallel provider calls in a suite run so a large suite does not trip rate limits.
+MAX_PARALLEL_CASES = 5
 
 
 class Provider(BaseModel):
     id: str
     name: str
-    model: str
-    live_model: str
     color: str
+    default_model: str | None
     configured: bool
-    status: Literal["ready", "not_configured"]
-    required_env: str | None = None
+    required_env: str
+
+
+class ProviderModels(BaseModel):
+    provider: str
+    models: list[str]
+    default_model: str | None
+    error: str | None = None
 
 
 class Message(BaseModel):
@@ -123,8 +108,7 @@ class RunMetric(BaseModel):
     conversation_id: str
     provider: str
     model: str
-    mode: Literal["demo", "live"]
-    status: Literal["complete", "error"]
+    status: Literal["complete", "error", "stopped"]
     latency_ms: int
     prompt_tokens: int
     completion_tokens: int
@@ -142,13 +126,12 @@ class MetricsSummary(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    provider: str = "openai"
-    model: str = "gpt-4o"
+    provider: str
+    model: str = Field(min_length=1, max_length=180)
     prompt: str = Field(min_length=1, max_length=50_000)
     system_prompt: str = "You are a helpful assistant."
-    temperature: float = Field(default=0.7, ge=0, le=2)
-    max_tokens: int = Field(default=1024, ge=1, le=16_384)
-    mode: Literal["demo", "live"] = "demo"
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int = Field(default=4096, ge=1, le=64_000)
     conversation_id: str | None = None
 
 
@@ -222,7 +205,6 @@ class Comparison(BaseModel):
     title: str
     prompt: str
     system_prompt: str
-    mode: Literal["demo", "live"]
     created_at: datetime
     results: list[ComparisonResult] = Field(default_factory=list)
 
@@ -231,9 +213,8 @@ class ComparisonCreate(BaseModel):
     title: str = Field(default="Model comparison", min_length=1, max_length=120)
     prompt: str = Field(min_length=1, max_length=50_000)
     system_prompt: str = Field(default="You are a helpful assistant.", max_length=20_000)
-    temperature: float = Field(default=0.7, ge=0, le=2)
-    max_tokens: int = Field(default=1024, ge=1, le=16_384)
-    mode: Literal["demo", "live"] = "demo"
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int = Field(default=4096, ge=1, le=64_000)
     targets: list[ComparisonTarget] = Field(min_length=2, max_length=5)
 
 
@@ -471,17 +452,19 @@ def initialize_database() -> None:
 
 
 def to_provider(spec: ProviderSpec) -> Provider:
-    configured = spec.is_configured()
     return Provider(
-        id=spec.id,
-        name=spec.name,
-        model=spec.model,
-        live_model=spec.live_model,
-        color=spec.color,
-        configured=configured,
-        status="ready" if configured else "not_configured",
-        required_env=spec.env_key or spec.api_base_env,
+        id=spec.id, name=spec.name, color=spec.color, default_model=spec.default_model,
+        configured=spec.is_configured(), required_env=spec.required_env,
     )
+
+
+def require_live_provider(provider_id: str) -> ProviderSpec:
+    spec = PROVIDER_BY_ID.get(provider_id)
+    if spec is None:
+        raise HTTPException(status_code=422, detail=f"Unknown provider: {provider_id}")
+    if not spec.is_configured():
+        raise HTTPException(status_code=409, detail=f"{spec.name} is not configured. Set {spec.required_env} in your environment and restart the API.")
+    return spec
 
 
 def row_to_message(row: sqlite3.Row) -> Message:
@@ -494,7 +477,7 @@ def row_to_conversation(row: sqlite3.Row, messages: list[Message] | None = None)
 
 def row_to_run(row: sqlite3.Row) -> RunMetric:
     return RunMetric(
-        id=row["id"], conversation_id=row["conversation_id"], provider=row["provider"], model=row["model"], mode=row["mode"],
+        id=row["id"], conversation_id=row["conversation_id"], provider=row["provider"], model=row["model"],
         status=row["status"], latency_ms=row["latency_ms"], prompt_tokens=row["prompt_tokens"], completion_tokens=row["completion_tokens"],
         cost_usd=row["cost_usd"], token_source=row["token_source"], created_at=row["created_at"],
     )
@@ -524,13 +507,6 @@ def row_to_evaluation_result(row: sqlite3.Row) -> EvaluationResult:
     return EvaluationResult(id=row["id"], evaluation_id=row["evaluation_id"], assertion_type=row["assertion_type"], expected=row["expected"], passed=bool(row["passed"]), detail=row["detail"])
 
 
-def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float | None:
-    rates = MODEL_PRICES.get(model)
-    if rates is None:
-        return None
-    return round((prompt_tokens * rates[0] + completion_tokens * rates[1]) / 1_000_000, 8)
-
-
 def create_conversation_record(title: str) -> Conversation:
     created_at = now_string()
     conversation = Conversation(id=str(uuid4()), title=title, created_at=created_at, updated_at=created_at)
@@ -546,7 +522,7 @@ def get_conversation_record(conversation_id: str, include_messages: bool = True)
             return None
         messages: list[Message] = []
         if include_messages:
-            rows = connection.execute("SELECT id, role, content, model, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at", (conversation_id,)).fetchall()
+            rows = connection.execute("SELECT id, role, content, model, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid", (conversation_id,)).fetchall()
             messages = [row_to_message(row) for row in rows]
     return row_to_conversation(conversation_row, messages)
 
@@ -559,14 +535,15 @@ def persist_message(conversation_id: str, role: Literal["user", "assistant", "sy
     return message
 
 
-def persist_run(conversation_id: str, request: ChatRequest, status: Literal["complete", "error"], latency_ms: int, prompt_tokens: int, completion_tokens: int, token_source: Literal["estimated", "provider"] = "estimated", cost_usd: float | None = None) -> RunMetric:
-    calculated_cost = cost_usd if cost_usd is not None else estimate_cost_usd(request.model, prompt_tokens, completion_tokens)
-    run = RunMetric(id=str(uuid4()), conversation_id=conversation_id, provider=request.provider, model=request.model, mode=request.mode, status=status, latency_ms=latency_ms, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, cost_usd=calculated_cost, token_source=token_source, created_at=now_string())
+def persist_run(conversation_id: str, request: ChatRequest, status: Literal["complete", "error", "stopped"], latency_ms: int, prompt_tokens: int, completion_tokens: int, token_source: Literal["estimated", "provider"] = "estimated") -> RunMetric:
+    cost_usd = None if status == "error" else estimate_cost_usd(request.provider, request.model, prompt_tokens, completion_tokens)
+    run = RunMetric(id=str(uuid4()), conversation_id=conversation_id, provider=request.provider, model=request.model, status=status, latency_ms=latency_ms, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, cost_usd=cost_usd, token_source=token_source, created_at=now_string())
     with db_connection() as connection:
+        # The mode column stays for databases created before demo mode was removed.
         connection.execute(
             """INSERT INTO runs (id, conversation_id, provider, model, mode, status, latency_ms, prompt_tokens, completion_tokens, cost_usd, token_source, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (run.id, run.conversation_id, run.provider, run.model, run.mode, run.status, run.latency_ms, run.prompt_tokens, run.completion_tokens, run.cost_usd, run.token_source, run.created_at.isoformat()),
+               VALUES (?, ?, ?, ?, 'live', ?, ?, ?, ?, ?, ?, ?)""",
+            (run.id, run.conversation_id, run.provider, run.model, run.status, run.latency_ms, run.prompt_tokens, run.completion_tokens, run.cost_usd, run.token_source, run.created_at.isoformat()),
         )
     return run
 
@@ -575,85 +552,112 @@ def estimate_tokens(text: str) -> int:
     return max(1, round(len(text) / 4)) if text else 0
 
 
-def create_demo_reply(request: ChatRequest) -> str:
-    subject = request.prompt.strip().replace("\n", " ")
-    if len(subject) > 140:
-        subject = f"{subject[:137]}..."
-    return (
-        f"Signal received. Here is a practical response for: **{subject}**\n\n"
-        "01 — Establish a safe baseline: define clear resource limits, probes, and a rollback boundary before changing traffic.\n"
-        "02 — Instrument the path: measure latency, saturation, errors, and the deployment version in one view.\n"
-        "03 — Add failure tolerance: spread replicas, protect disruptions, and test the dependency-timeout path.\n\n"
-        f"This is a deterministic **demo run**. Switch to Live mode after configuring {request.provider} to send this exact prompt, system instruction, temperature, and token cap to a real model."
-    )
-
-
 def sse(payload: dict[str, Any], event_type: str = "message") -> str:
     return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"
 
 
-async def demo_chunks(request: ChatRequest) -> AsyncIterator[str]:
-    for word in create_demo_reply(request).split(" "):
-        yield f"{word} "
-        await asyncio.sleep(0.012)
+def build_chat_messages(system_prompt: str, history: list[Message], prompt: str) -> list[dict[str, str]]:
+    """Assemble the full conversation for the model.
+
+    Only answered turns are replayed. A prompt whose run failed has no reply, and sending it
+    again would put two user messages in a row, which some providers reject.
+    """
+    messages: list[dict[str, str]] = []
+    if system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt})
+    pending: str | None = None
+    for message in history:
+        if message.role == "user":
+            pending = message.content
+        elif message.role == "assistant" and pending is not None and message.content.strip():
+            messages.append({"role": "user", "content": pending})
+            messages.append({"role": "assistant", "content": message.content})
+            pending = None
+    messages.append({"role": "user", "content": prompt})
+    return messages
 
 
-async def live_chunks(request: ChatRequest, spec: ProviderSpec, usage_state: dict[str, Any]) -> AsyncIterator[str]:
+@dataclass
+class Execution:
+    text: str
+    latency_ms: int
+    prompt_tokens: int
+    completion_tokens: int
+    token_source: Literal["estimated", "provider"]
+    cost_usd: float | None
+    error: str | None = None
+
+
+def resolve_tokens(usage: RunUsage, messages: list[dict[str, str]], text: str) -> tuple[int, int, Literal["estimated", "provider"]]:
+    if usage.prompt_tokens is not None and usage.completion_tokens is not None:
+        return usage.prompt_tokens, usage.completion_tokens, "provider"
+    return estimate_tokens(" ".join(message["content"] for message in messages)), estimate_tokens(text), "estimated"
+
+
+def empty_response_error(usage: RunUsage) -> str:
+    if usage.finish_reason == "length":
+        return "The model used its whole token limit before writing an answer. Raise maximum tokens and try again."
+    return f"The model returned no text (finish reason: {usage.finish_reason or 'not reported'})."
+
+
+async def execute_prompt(spec: ProviderSpec, model: str, system_prompt: str, prompt: str, temperature: float | None, max_tokens: int) -> Execution:
+    """Run one prompt to completion, reporting provider failures in the result."""
+    messages = build_chat_messages(system_prompt, [], prompt)
+    usage = RunUsage()
+    text = ""
+    error_text: str | None = None
+    started_at = time.perf_counter()
     try:
-        from litellm import acompletion
-    except ImportError as error:  # pragma: no cover
-        raise RuntimeError("LiteLLM is not installed. Run pip install -r requirements.txt.") from error
-
-    parameters: dict[str, Any] = {
-        "model": spec.live_model,
-        "messages": [{"role": "system", "content": request.system_prompt}, {"role": "user", "content": request.prompt}],
-        "temperature": request.temperature,
-        "max_tokens": request.max_tokens,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    if spec.api_base_env:
-        parameters["api_base"] = os.environ[spec.api_base_env]
-    response = await acompletion(**parameters)
-    async for chunk in response:
-        usage = getattr(chunk, "usage", None)
-        if usage:
-            if isinstance(usage, dict):
-                p_tok = usage.get("prompt_tokens")
-                c_tok = usage.get("completion_tokens")
-            else:
-                p_tok = getattr(usage, "prompt_tokens", None)
-                c_tok = getattr(usage, "completion_tokens", None)
-            if p_tok is not None:
-                usage_state["prompt_tokens"] = p_tok
-            if c_tok is not None:
-                usage_state["completion_tokens"] = c_tok
-        choices = getattr(chunk, "choices", [])
-        if choices:
-            delta = getattr(choices[0], "delta", None)
-            content = getattr(delta, "content", None) if delta else None
-            if content:
-                yield content
+        async for token in stream_completion(spec, model, messages, max_tokens, temperature, usage):
+            text += token
+        if not text.strip():
+            error_text = empty_response_error(usage)
+    except Exception as error:
+        error_text = str(error) or "Provider execution failed."
+    latency_ms = round((time.perf_counter() - started_at) * 1000)
+    prompt_tokens, completion_tokens, token_source = resolve_tokens(usage, messages, text)
+    cost = None if error_text else estimate_cost_usd(spec.id, model, prompt_tokens, completion_tokens)
+    return Execution(text.strip(), latency_ms, prompt_tokens, completion_tokens, token_source, cost, error_text)
 
 
-async def stream_response(request: ChatRequest, conversation: Conversation, spec: ProviderSpec) -> AsyncIterator[str]:
+async def stream_response(request: ChatRequest, conversation: Conversation, spec: ProviderSpec, messages: list[dict[str, str]]) -> AsyncIterator[str]:
     started_at = time.perf_counter()
     text = ""
-    usage_state: dict[str, Any] = {}
+    usage = RunUsage()
+    recorded = False
+
+    def record(status: Literal["complete", "error", "stopped"]) -> RunMetric:
+        nonlocal recorded
+        recorded = True
+        latency_ms = round((time.perf_counter() - started_at) * 1000)
+        prompt_tokens, completion_tokens, token_source = resolve_tokens(usage, messages, text)
+        return persist_run(conversation.id, request, status, latency_ms, prompt_tokens, completion_tokens, token_source)
+
+    source = stream_completion(spec, request.model, messages, request.max_tokens, request.temperature, usage)
     try:
-        source = demo_chunks(request) if request.mode == "demo" else live_chunks(request, spec, usage_state)
+        # Sent first so a run that is stopped or fails can still be continued in the same conversation.
+        yield sse({"type": "start", "conversation_id": conversation.id, "title": conversation.title})
         async for token in source:
             text += token
             yield sse({"type": "token", "content": token})
+        if not text.strip():
+            raise RuntimeError(empty_response_error(usage))
         assistant_message = persist_message(conversation.id, "assistant", text.strip(), request.model)
-        latency_ms = round((time.perf_counter() - started_at) * 1000)
-        provider_usage = usage_state.get("prompt_tokens") is not None
-        metrics = persist_run(conversation.id, request, "complete", latency_ms, int(usage_state.get("prompt_tokens") or estimate_tokens(f"{request.system_prompt} {request.prompt}")), int(usage_state.get("completion_tokens") or estimate_tokens(text)), "provider" if provider_usage else "estimated")
-        yield sse({"type": "complete", "conversation_id": conversation.id, "title": conversation.title, "message_id": assistant_message.id, "metrics": metrics.model_dump(mode="json")})
+        metrics = record("complete")
+        yield sse({"type": "complete", "conversation_id": conversation.id, "title": conversation.title, "message_id": assistant_message.id, "truncated": usage.finish_reason == "length", "metrics": metrics.model_dump(mode="json")})
+    except (asyncio.CancelledError, GeneratorExit):
+        # The browser disconnected or the user pressed Stop: keep what was generated.
+        if not recorded:
+            if text.strip():
+                persist_message(conversation.id, "assistant", text.strip(), request.model)
+            record("stopped")
+        raise
     except Exception as error:
-        latency_ms = round((time.perf_counter() - started_at) * 1000)
-        persist_run(conversation.id, request, "error", latency_ms, estimate_tokens(f"{request.system_prompt} {request.prompt}"), estimate_tokens(text))
+        if not recorded:
+            record("error")
         yield sse({"type": "error", "message": str(error) or "The provider run failed."})
+    finally:
+        await source.aclose()
 
 
 def get_prompt_record(prompt_id: str, include_revisions: bool = True) -> PromptTemplate | None:
@@ -673,20 +677,8 @@ def append_prompt_revision(connection: sqlite3.Connection, prompt_id: str, versi
 
 
 async def run_comparison_target(comparison_id: str, payload: ComparisonCreate, target: ComparisonTarget) -> ComparisonResult:
-    spec = PROVIDER_BY_ID[target.provider]
-    request = ChatRequest(provider=target.provider, model=target.model, prompt=payload.prompt, system_prompt=payload.system_prompt, temperature=payload.temperature, max_tokens=payload.max_tokens, mode=payload.mode)
-    started_at = time.perf_counter()
-    usage_state: dict[str, Any] = {}
-    text = ""
-    try:
-        source = demo_chunks(request) if payload.mode == "demo" else live_chunks(request, spec, usage_state)
-        async for token in source:
-            text += token
-        prompt_tokens = int(usage_state.get("prompt_tokens") or estimate_tokens(f"{payload.system_prompt} {payload.prompt}"))
-        completion_tokens = int(usage_state.get("completion_tokens") or estimate_tokens(text))
-        return ComparisonResult(id=str(uuid4()), comparison_id=comparison_id, provider=target.provider, model=target.model, response=text.strip(), status="complete", latency_ms=round((time.perf_counter() - started_at) * 1000), prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, cost_usd=estimate_cost_usd(target.model, prompt_tokens, completion_tokens), token_source="provider" if usage_state.get("prompt_tokens") is not None else "estimated", created_at=now_string())
-    except Exception as error:
-        return ComparisonResult(id=str(uuid4()), comparison_id=comparison_id, provider=target.provider, model=target.model, response=text.strip(), status="error", latency_ms=round((time.perf_counter() - started_at) * 1000), prompt_tokens=estimate_tokens(f"{payload.system_prompt} {payload.prompt}"), completion_tokens=estimate_tokens(text), cost_usd=None, token_source="estimated", error=str(error) or "Provider execution failed.", created_at=now_string())
+    run = await execute_prompt(PROVIDER_BY_ID[target.provider], target.model, payload.system_prompt, payload.prompt, payload.temperature, payload.max_tokens)
+    return ComparisonResult(id=str(uuid4()), comparison_id=comparison_id, provider=target.provider, model=target.model, response=run.text, status="error" if run.error else "complete", latency_ms=run.latency_ms, prompt_tokens=run.prompt_tokens, completion_tokens=run.completion_tokens, cost_usd=run.cost_usd, token_source=run.token_source, error=run.error, created_at=now_string())
 
 
 def evaluate_assertion(output: str, assertion: EvaluationAssertion) -> tuple[bool, str]:
@@ -725,17 +717,27 @@ def list_providers() -> list[Provider]:
     return [to_provider(spec) for spec in PROVIDER_SPECS]
 
 
+@app.get("/api/providers/{provider_id}/models", response_model=ProviderModels, tags=["providers"])
+async def list_provider_models(provider_id: str, refresh: bool = False) -> ProviderModels:
+    spec = require_live_provider(provider_id)
+    try:
+        models = await discover_models(spec, refresh)
+    except ModelDiscoveryError as error:
+        return ProviderModels(provider=spec.id, models=[], default_model=spec.default_model, error=str(error))
+    return ProviderModels(provider=spec.id, models=models, default_model=choose_default_model(spec, models))
+
+
 @app.get("/api/metrics/summary", response_model=MetricsSummary, tags=["metrics"])
 def metrics_summary() -> MetricsSummary:
     with db_connection() as connection:
-        row = connection.execute("""SELECT COUNT(*) AS total_runs, COALESCE(SUM(CASE WHEN status = 'complete' THEN 1 ELSE 0 END), 0) AS completed_runs, COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens, COALESCE(AVG(latency_ms), 0) AS average_latency_ms, SUM(cost_usd) AS total_cost_usd FROM runs""").fetchone()
+        row = connection.execute("""SELECT COUNT(*) AS total_runs, COALESCE(SUM(CASE WHEN status = 'complete' THEN 1 ELSE 0 END), 0) AS completed_runs, COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens, COALESCE(AVG(latency_ms), 0) AS average_latency_ms, SUM(cost_usd) AS total_cost_usd FROM runs WHERE mode = 'live'""").fetchone()
     return MetricsSummary(total_runs=row["total_runs"], completed_runs=row["completed_runs"], total_tokens=row["total_tokens"], average_latency_ms=round(row["average_latency_ms"]), total_cost_usd=row["total_cost_usd"])
 
 
 @app.get("/api/analytics/costs", response_model=CostAnalytics, tags=["analytics"])
 def cost_analytics() -> CostAnalytics:
     with db_connection() as connection:
-        rows = connection.execute("""SELECT provider, model, COUNT(*) AS runs, SUM(prompt_tokens + completion_tokens) AS tokens, SUM(cost_usd) AS total_cost_usd, AVG(latency_ms) AS average_latency_ms FROM (SELECT provider, model, prompt_tokens, completion_tokens, cost_usd, latency_ms FROM runs WHERE status = 'complete' UNION ALL SELECT provider, model, prompt_tokens, completion_tokens, cost_usd, latency_ms FROM comparison_results WHERE status = 'complete' UNION ALL SELECT test_suite_runs.provider, test_suite_runs.model, test_case_runs.prompt_tokens, test_case_runs.completion_tokens, test_case_runs.cost_usd, test_case_runs.latency_ms FROM test_case_runs INNER JOIN test_suite_runs ON test_suite_runs.id = test_case_runs.suite_run_id WHERE test_case_runs.status = 'complete') GROUP BY provider, model ORDER BY total_cost_usd DESC, tokens DESC""").fetchall()
+        rows = connection.execute("""SELECT provider, model, COUNT(*) AS runs, SUM(prompt_tokens + completion_tokens) AS tokens, SUM(cost_usd) AS total_cost_usd, AVG(latency_ms) AS average_latency_ms FROM (SELECT provider, model, prompt_tokens, completion_tokens, cost_usd, latency_ms FROM runs WHERE status != 'error' AND mode = 'live' UNION ALL SELECT provider, model, prompt_tokens, completion_tokens, cost_usd, latency_ms FROM comparison_results WHERE status = 'complete' AND comparison_id IN (SELECT id FROM comparisons WHERE mode = 'live') UNION ALL SELECT test_suite_runs.provider, test_suite_runs.model, test_case_runs.prompt_tokens, test_case_runs.completion_tokens, test_case_runs.cost_usd, test_case_runs.latency_ms FROM test_case_runs INNER JOIN test_suite_runs ON test_suite_runs.id = test_case_runs.suite_run_id WHERE test_case_runs.status = 'complete' AND test_suite_runs.mode = 'live') GROUP BY provider, model ORDER BY total_cost_usd DESC, tokens DESC""").fetchall()
     breakdown = [CostBreakdown(provider=row["provider"], model=row["model"], runs=row["runs"], tokens=row["tokens"] or 0, total_cost_usd=row["total_cost_usd"], average_latency_ms=round(row["average_latency_ms"] or 0)) for row in rows]
     return CostAnalytics(total_runs=sum(item.runs for item in breakdown), total_tokens=sum(item.tokens for item in breakdown), total_cost_usd=round(sum(item.total_cost_usd or 0 for item in breakdown), 8) if any(item.total_cost_usd is not None for item in breakdown) else None, by_model=breakdown)
 
@@ -775,32 +777,20 @@ def delete_conversation(conversation_id: str) -> Response:
 
 @app.post("/api/chat/stream", tags=["chat"])
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
-    spec = PROVIDER_BY_ID.get(request.provider)
-    if spec is None:
-        raise HTTPException(status_code=422, detail=f"Unknown provider: {request.provider}")
-    if request.mode == "live" and not spec.is_configured():
-        raise HTTPException(status_code=409, detail=f"{spec.name} is not configured. Set {spec.env_key or spec.api_base_env} in your environment and restart the API.")
+    spec = require_live_provider(request.provider)
     if request.conversation_id:
-        conversation = get_conversation_record(request.conversation_id, include_messages=False)
+        conversation = get_conversation_record(request.conversation_id)
         if conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
     else:
         conversation = create_conversation_record(request.prompt.strip().split("\n", maxsplit=1)[0][:72] or "Untitled playground")
 
-    should_persist_system = True
-    if request.conversation_id:
-        with db_connection() as connection:
-            existing_system = connection.execute(
-                "SELECT content FROM messages WHERE conversation_id = ? AND role = 'system' ORDER BY created_at DESC LIMIT 1",
-                (conversation.id,),
-            ).fetchone()
-            if existing_system and existing_system["content"] == request.system_prompt:
-                should_persist_system = False
-
-    if should_persist_system:
+    messages = build_chat_messages(request.system_prompt, conversation.messages, request.prompt)
+    previous_system = next((message.content for message in reversed(conversation.messages) if message.role == "system"), None)
+    if previous_system != request.system_prompt:
         persist_message(conversation.id, "system", request.system_prompt)
     persist_message(conversation.id, "user", request.prompt)
-    return StreamingResponse(stream_response(request, conversation, spec), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+    return StreamingResponse(stream_response(request, conversation, spec, messages), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/prompts", response_model=list[PromptTemplate], tags=["prompts"])
@@ -882,13 +872,13 @@ def delete_prompt(prompt_id: str) -> Response:
 @app.get("/api/comparisons", response_model=list[Comparison], tags=["comparisons"])
 def list_comparisons() -> list[Comparison]:
     with db_connection() as connection:
-        rows = connection.execute("SELECT * FROM comparisons ORDER BY created_at DESC LIMIT 25").fetchall()
-        result_rows = connection.execute("SELECT * FROM comparison_results ORDER BY created_at").fetchall()
+        rows = connection.execute("SELECT * FROM comparisons WHERE mode = 'live' ORDER BY created_at DESC LIMIT 25").fetchall()
+        result_rows = connection.execute("SELECT * FROM comparison_results ORDER BY rowid").fetchall()
     results: dict[str, list[ComparisonResult]] = {}
     for row in result_rows:
         result = row_to_comparison_result(row)
         results.setdefault(result.comparison_id, []).append(result)
-    return [Comparison(id=row["id"], title=row["title"], prompt=row["prompt"], system_prompt=row["system_prompt"], mode=row["mode"], created_at=row["created_at"], results=results.get(row["id"], [])) for row in rows]
+    return [Comparison(id=row["id"], title=row["title"], prompt=row["prompt"], system_prompt=row["system_prompt"], created_at=row["created_at"], results=results.get(row["id"], [])) for row in rows]
 
 
 @app.post("/api/comparisons", response_model=Comparison, status_code=201, tags=["comparisons"])
@@ -897,19 +887,15 @@ async def create_comparison(payload: ComparisonCreate) -> Comparison:
     if len(unique_targets) != len(payload.targets):
         raise HTTPException(status_code=422, detail="Each comparison target must be unique")
     for target in payload.targets:
-        spec = PROVIDER_BY_ID.get(target.provider)
-        if spec is None:
-            raise HTTPException(status_code=422, detail=f"Unknown provider: {target.provider}")
-        if payload.mode == "live" and not spec.is_configured():
-            raise HTTPException(status_code=409, detail=f"{spec.name} is not configured for Live mode")
+        require_live_provider(target.provider)
     comparison_id, timestamp = str(uuid4()), now_string()
     with db_connection() as connection:
-        connection.execute("INSERT INTO comparisons (id, title, prompt, system_prompt, mode, created_at) VALUES (?, ?, ?, ?, ?, ?)", (comparison_id, payload.title.strip(), payload.prompt, payload.system_prompt, payload.mode, timestamp))
+        connection.execute("INSERT INTO comparisons (id, title, prompt, system_prompt, mode, created_at) VALUES (?, ?, ?, ?, 'live', ?)", (comparison_id, payload.title.strip(), payload.prompt, payload.system_prompt, timestamp))
     results = await asyncio.gather(*(run_comparison_target(comparison_id, payload, target) for target in payload.targets))
     with db_connection() as connection:
         for result in results:
             connection.execute("INSERT INTO comparison_results (id, comparison_id, provider, model, response, status, latency_ms, prompt_tokens, completion_tokens, cost_usd, token_source, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (result.id, result.comparison_id, result.provider, result.model, result.response, result.status, result.latency_ms, result.prompt_tokens, result.completion_tokens, result.cost_usd, result.token_source, result.error, result.created_at.isoformat()))
-    return Comparison(id=comparison_id, title=payload.title.strip(), prompt=payload.prompt, system_prompt=payload.system_prompt, mode=payload.mode, created_at=timestamp, results=results)
+    return Comparison(id=comparison_id, title=payload.title.strip(), prompt=payload.prompt, system_prompt=payload.system_prompt, created_at=timestamp, results=results)
 
 
 @app.delete("/api/comparisons/{comparison_id}", status_code=204, tags=["comparisons"])
@@ -1082,7 +1068,6 @@ class TestSuiteRun(BaseModel):
     suite_id: str
     provider: str
     model: str
-    mode: Literal["demo", "live"]
     status: Literal["complete", "error"]
     total_cases: int
     passed_cases: int
@@ -1104,11 +1089,10 @@ class TestSuite(BaseModel):
 
 
 class TestSuiteRunRequest(BaseModel):
-    provider: str = "openai"
-    model: str = "gpt-4o"
-    mode: Literal["demo", "live"] = "demo"
-    temperature: float = Field(default=0.7, ge=0, le=2)
-    max_tokens: int = Field(default=1024, ge=1, le=16_384)
+    provider: str
+    model: str = Field(min_length=1, max_length=180)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int = Field(default=4096, ge=1, le=64_000)
 
 
 def initialize_quality_database() -> None:
@@ -1205,35 +1189,29 @@ def get_test_suite_record(suite_id: str, include_runs: bool = True) -> TestSuite
         case_rows = connection.execute("SELECT * FROM test_cases WHERE suite_id = ? ORDER BY created_at", (suite_id,)).fetchall()
         runs: list[TestSuiteRun] = []
         if include_runs:
-            run_rows = connection.execute("SELECT * FROM test_suite_runs WHERE suite_id = ? ORDER BY created_at DESC LIMIT 20", (suite_id,)).fetchall()
+            run_rows = connection.execute("SELECT * FROM test_suite_runs WHERE suite_id = ? AND mode = 'live' ORDER BY created_at DESC LIMIT 20", (suite_id,)).fetchall()
             if run_rows:
                 run_ids = [row["id"] for row in run_rows]
                 placeholders = ",".join("?" for _ in run_ids)
-                case_run_rows = connection.execute(f"SELECT * FROM test_case_runs WHERE suite_run_id IN ({placeholders}) ORDER BY created_at", run_ids).fetchall()
+                case_run_rows = connection.execute(f"SELECT * FROM test_case_runs WHERE suite_run_id IN ({placeholders}) ORDER BY rowid", run_ids).fetchall()
                 grouped_case_runs: dict[str, list[TestCaseRun]] = {}
                 for case_run_row in case_run_rows:
                     case_run = row_to_test_case_run(case_run_row)
                     grouped_case_runs.setdefault(case_run.suite_run_id, []).append(case_run)
-                runs = [TestSuiteRun(id=row["id"], suite_id=row["suite_id"], provider=row["provider"], model=row["model"], mode=row["mode"], status=row["status"], total_cases=row["total_cases"], passed_cases=row["passed_cases"], failed_cases=row["failed_cases"], created_at=row["created_at"], case_runs=grouped_case_runs.get(row["id"], [])) for row in run_rows]
+                runs = [TestSuiteRun(id=row["id"], suite_id=row["suite_id"], provider=row["provider"], model=row["model"], status=row["status"], total_cases=row["total_cases"], passed_cases=row["passed_cases"], failed_cases=row["failed_cases"], created_at=row["created_at"], case_runs=grouped_case_runs.get(row["id"], [])) for row in run_rows]
     return TestSuite(id=suite_row["id"], title=suite_row["title"], description=suite_row["description"], prompt_template=suite_row["prompt_template"], system_prompt=suite_row["system_prompt"], created_at=suite_row["created_at"], updated_at=suite_row["updated_at"], cases=[row_to_test_case(row) for row in case_rows], runs=runs)
 
 
-async def run_test_case(suite_run_id: str, suite: TestSuite, case: TestSuiteCase, request: TestSuiteRunRequest, spec: ProviderSpec) -> TestCaseRun:
+async def run_test_case(suite_run_id: str, suite: TestSuite, case: TestSuiteCase, request: TestSuiteRunRequest, spec: ProviderSpec, limiter: asyncio.Semaphore) -> TestCaseRun:
     prompt = suite.prompt_template.replace("{{input}}", case.input)
-    chat_request = ChatRequest(provider=request.provider, model=request.model, prompt=prompt, system_prompt=suite.system_prompt, temperature=request.temperature, max_tokens=request.max_tokens, mode=request.mode)
-    started_at = time.perf_counter()
-    text = ""
-    usage_state: dict[str, Any] = {}
-    try:
-        source = demo_chunks(chat_request) if request.mode == "demo" else live_chunks(chat_request, spec, usage_state)
-        async for token in source:
-            text += token
-        outcomes = [AssertionOutcome(assertion_type=assertion.type, expected=assertion.value, passed=passed, detail=detail) for assertion in case.assertions for passed, detail in [evaluate_assertion(text.strip(), assertion)]]
-        prompt_tokens = int(usage_state.get("prompt_tokens") or estimate_tokens(f"{suite.system_prompt} {prompt}"))
-        completion_tokens = int(usage_state.get("completion_tokens") or estimate_tokens(text))
-        return TestCaseRun(id=str(uuid4()), suite_run_id=suite_run_id, case_id=case.id, case_name=case.name, response=text.strip(), status="complete", passed=all(outcome.passed for outcome in outcomes), latency_ms=round((time.perf_counter() - started_at) * 1000), prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, cost_usd=estimate_cost_usd(request.model, prompt_tokens, completion_tokens), token_source="provider" if usage_state.get("prompt_tokens") is not None else "estimated", outcomes=outcomes, created_at=now_string())
-    except Exception as error:
-        return TestCaseRun(id=str(uuid4()), suite_run_id=suite_run_id, case_id=case.id, case_name=case.name, response=text.strip(), status="error", passed=False, latency_ms=round((time.perf_counter() - started_at) * 1000), prompt_tokens=estimate_tokens(f"{suite.system_prompt} {prompt}"), completion_tokens=estimate_tokens(text), cost_usd=None, token_source="estimated", error=str(error) or "Provider execution failed.", outcomes=[], created_at=now_string())
+    async with limiter:
+        run = await execute_prompt(spec, request.model, suite.system_prompt, prompt, request.temperature, request.max_tokens)
+    outcomes: list[AssertionOutcome] = []
+    if run.error is None:
+        for assertion in case.assertions:
+            passed, detail = evaluate_assertion(run.text, assertion)
+            outcomes.append(AssertionOutcome(assertion_type=assertion.type, expected=assertion.value, passed=passed, detail=detail))
+    return TestCaseRun(id=str(uuid4()), suite_run_id=suite_run_id, case_id=case.id, case_name=case.name, response=run.text, status="error" if run.error else "complete", passed=run.error is None and all(outcome.passed for outcome in outcomes), latency_ms=run.latency_ms, prompt_tokens=run.prompt_tokens, completion_tokens=run.completion_tokens, cost_usd=run.cost_usd, token_source=run.token_source, error=run.error, outcomes=outcomes, created_at=now_string())
 
 
 SAFETY_PATTERNS: tuple[tuple[str, Literal["secret", "pii"], Literal["medium", "high", "critical"], re.Pattern[str]], ...] = (
@@ -1324,17 +1302,14 @@ async def run_test_suite(suite_id: str, payload: TestSuiteRunRequest) -> TestSui
     suite = get_test_suite_record(suite_id, include_runs=False)
     if suite is None:
         raise HTTPException(status_code=404, detail="Test suite not found")
-    spec = PROVIDER_BY_ID.get(payload.provider)
-    if spec is None:
-        raise HTTPException(status_code=422, detail=f"Unknown provider: {payload.provider}")
-    if payload.mode == "live" and not spec.is_configured():
-        raise HTTPException(status_code=409, detail=f"{spec.name} is not configured for Live mode")
+    spec = require_live_provider(payload.provider)
+    limiter = asyncio.Semaphore(MAX_PARALLEL_CASES)
     suite_run_id, timestamp = str(uuid4()), now_string()
-    case_runs = await asyncio.gather(*(run_test_case(suite_run_id, suite, case, payload, spec) for case in suite.cases))
+    case_runs = await asyncio.gather(*(run_test_case(suite_run_id, suite, case, payload, spec, limiter) for case in suite.cases))
     completed = all(case_run.status == "complete" for case_run in case_runs)
-    run = TestSuiteRun(id=suite_run_id, suite_id=suite_id, provider=payload.provider, model=payload.model, mode=payload.mode, status="complete" if completed else "error", total_cases=len(case_runs), passed_cases=sum(case_run.passed for case_run in case_runs), failed_cases=sum(not case_run.passed for case_run in case_runs), created_at=timestamp, case_runs=case_runs)
+    run = TestSuiteRun(id=suite_run_id, suite_id=suite_id, provider=payload.provider, model=payload.model, status="complete" if completed else "error", total_cases=len(case_runs), passed_cases=sum(case_run.passed for case_run in case_runs), failed_cases=sum(not case_run.passed for case_run in case_runs), created_at=timestamp, case_runs=case_runs)
     with db_connection() as connection:
-        connection.execute("INSERT INTO test_suite_runs (id, suite_id, provider, model, mode, status, total_cases, passed_cases, failed_cases, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (run.id, run.suite_id, run.provider, run.model, run.mode, run.status, run.total_cases, run.passed_cases, run.failed_cases, run.created_at.isoformat()))
+        connection.execute("INSERT INTO test_suite_runs (id, suite_id, provider, model, mode, status, total_cases, passed_cases, failed_cases, created_at) VALUES (?, ?, ?, ?, 'live', ?, ?, ?, ?, ?)", (run.id, run.suite_id, run.provider, run.model, run.status, run.total_cases, run.passed_cases, run.failed_cases, run.created_at.isoformat()))
         connection.execute("UPDATE test_suites SET updated_at = ? WHERE id = ?", (now_string(), suite_id))
         for case_run in case_runs:
             connection.execute("INSERT INTO test_case_runs (id, suite_run_id, case_id, case_name, response, status, passed, latency_ms, prompt_tokens, completion_tokens, cost_usd, token_source, error, outcomes_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (case_run.id, case_run.suite_run_id, case_run.case_id, case_run.case_name, case_run.response, case_run.status, int(case_run.passed), case_run.latency_ms, case_run.prompt_tokens, case_run.completion_tokens, case_run.cost_usd, case_run.token_source, case_run.error, json.dumps([outcome.model_dump() for outcome in case_run.outcomes]), case_run.created_at.isoformat()))
