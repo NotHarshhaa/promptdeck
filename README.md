@@ -175,8 +175,8 @@ pytest
 - 📝 Response evaluations with several rules per check (contains, absence, exact match, JSON validity, and length)
 - 🧪 Editable test suites with several rules per case, and a grid of recent results by model
 - 👍 Human feedback controls for completed prompt runs
-- 🛡️ On-demand local scan that finds and redacts likely secrets and PII in a draft prompt
-- 📤 Conversation exports in Markdown, JSON, CSV, and HTML
+- 🛡️ On-demand scan that marks likely secrets and personal details in a prompt, and lets you choose what to redact
+- 📤 Conversation exports in Markdown, JSON, CSV, and HTML, with a preview before you download
 
 **Planned (v0.4+):**
 - 📊 Response-time charts

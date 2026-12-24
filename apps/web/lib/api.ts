@@ -43,15 +43,24 @@ export async function apiFetch(path: string, options: RequestInit = {}) {
 
 export type ExportFormat = "markdown" | "json" | "csv" | "html"
 
-export async function downloadRun(conversationId: string, format: ExportFormat) {
+export async function exportRun(conversationId: string, format: ExportFormat) {
   const response = await apiFetch(`/api/exports/conversations/${conversationId}?format=${format}`)
   if (!response.ok) throw await responseError(response, "This run could not be exported.")
-  const url = URL.createObjectURL(await response.blob())
+  const name = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1]
+  return { blob: await response.blob(), name: name ?? `promptdeck-export.${format === "markdown" ? "md" : format}` }
+}
+
+export function saveFile({ blob, name }: { blob: Blob; name: string }) {
+  const url = URL.createObjectURL(blob)
   const link = document.createElement("a")
   link.href = url
-  link.download = `promptdeck-export.${format === "markdown" ? "md" : format}`
+  link.download = name
   link.click()
   URL.revokeObjectURL(url)
+}
+
+export async function downloadRun(conversationId: string, format: ExportFormat) {
+  saveFile(await exportRun(conversationId, format))
 }
 
 export function getSession() {

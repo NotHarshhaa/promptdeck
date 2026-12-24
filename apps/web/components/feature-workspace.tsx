@@ -4,7 +4,6 @@ import { type FormEvent, useEffect, useMemo, useState } from "react"
 import {
   Check,
   Copy,
-  Download,
   GitCompare,
   Plus,
   RefreshCw,
@@ -15,6 +14,7 @@ import {
 
 import { AnalyticsView } from "@/components/analytics-view"
 import { Evaluations } from "@/components/evaluations"
+import { ExportsView } from "@/components/exports-view"
 import { MarkdownMessage } from "@/components/markdown-message"
 import { ModelPicker, ProviderSelect } from "@/components/model-picker"
 import { PromptLibrary } from "@/components/prompt-library"
@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip"
-import { downloadRun, errorText, type ExportFormat, type Provider, requestJson } from "@/lib/api"
+import { errorText, type Provider, requestJson } from "@/lib/api"
 
 export type FeatureView = "Compare models" | "Prompt library" | "Cost analytics" | "Evaluations" | "Exports" | "Test suites" | "Safety checks"
 
@@ -62,16 +62,12 @@ function formatTokens(value: number) {
   return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(value)
 }
 
-function FeatureWorkspaceContent({
-  view,
+function CompareModels({
   providers,
-  conversations,
   onUsePrompt,
   onRefresh,
 }: {
-  view: FeatureView
   providers: Provider[]
-  conversations: Conversation[]
   onUsePrompt: (content: string, systemPrompt: string) => void
   onRefresh: () => Promise<void>
 }) {
@@ -92,10 +88,6 @@ function FeatureWorkspaceContent({
     return [0, 1].map((key) => ({ key, provider: (configuredProviders[key] ?? configuredProviders[0]).id, model: "" }))
   }, [editedTargets, configuredProviders])
 
-  // Exports
-  const [exportConversationId, setExportConversationId] = useState("")
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("markdown")
-
   async function loadComparisons() {
     const data = await requestJson<Comparison[]>("/api/comparisons")
     setComparisons(data)
@@ -105,13 +97,13 @@ function FeatureWorkspaceContent({
     const load = async () => {
       setNotice(null)
       try {
-        if (view === "Compare models") await loadComparisons()
+        await loadComparisons()
       } catch (error) {
         setNotice(errorText(error))
       }
     }
     void load()
-  }, [view])
+  }, [])
 
   function updateTarget(key: number, change: Partial<ComparisonTarget>) {
     // Several pickers can report their default model at once, so build on the latest state.
@@ -168,58 +160,27 @@ function FeatureWorkspaceContent({
     }
   }
 
-  async function exportConversation() {
-    if (!exportConversationId) {
-      setNotice("Choose a saved run to export.")
-      return
-    }
-    setIsLoading(true)
-    try {
-      await downloadRun(exportConversationId, exportFormat)
-      setNotice("Download started.")
-    } catch (error) {
-      setNotice(errorText(error))
-    } finally {
-      setIsLoading(false)
-    }
-  }
-
-  const header =
-    view === "Compare models"
-      ? {
-          title: "Compare models",
-          description: "Send one prompt to several models and read the replies side by side.",
-        }
-      : {
-          title: "Exports",
-          description: "Download a conversation with its response times, tokens and costs.",
-        }
-
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 lg:py-9">
       <div className="mx-auto max-w-6xl pb-10">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-[1.75rem] leading-tight font-semibold">{header.title}</h1>
+              <h1 className="text-[1.75rem] leading-tight font-semibold">Compare models</h1>
             </div>
-            <p className="mt-1.5 max-w-2xl text-muted-foreground">{header.description}</p>
+            <p className="mt-1.5 max-w-2xl text-muted-foreground">Send one prompt to several models and read the replies side by side.</p>
           </div>
-          {view === "Compare models" && (
-            <Button
-              onPress={() => void loadComparisons()}
-              variant="outline"
-              size="sm"
-              isDisabled={isLoading}
-            >
-              <RefreshCw className={isLoading ? "animate-spin" : ""} /> Refresh
-            </Button>
-          )}
+          <Button
+            onPress={() => void loadComparisons()}
+            variant="outline"
+            size="sm"
+            isDisabled={isLoading}
+          >
+            <RefreshCw className={isLoading ? "animate-spin" : ""} /> Refresh
+          </Button>
         </div>
         {notice && <div className="mt-5 rounded-lg bg-accent px-4 py-3 text-sm text-accent-foreground">{notice}</div>}
 
-        {/* COMPARE MODELS */}
-        {view === "Compare models" && (
           <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-8">
             <form onSubmit={submitComparison} className="space-y-4">
               <Card className="border">
@@ -422,60 +383,7 @@ function FeatureWorkspaceContent({
               )}
             </div>
           </div>
-        )}
 
-        {/* EXPORTS */}
-        {view === "Exports" && (
-          <div className="mt-6 max-w-2xl">
-            <Card className="border">
-              <CardHeader className="border-b">
-                <CardTitle>Export a saved run</CardTitle>
-                <CardDescription>
-                  Every format includes the messages. Markdown, CSV and JSON also include run statistics.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <label className="block text-sm font-medium">
-                  Saved run
-                  <select
-                    value={exportConversationId}
-                    onChange={(event) => setExportConversationId(event.target.value)}
-                    className="field-select mt-2"
-                  >
-                    <option value="">Choose a run…</option>
-                    {conversations.map((conversation) => (
-                      <option key={conversation.id} value={conversation.id}>
-                        {conversation.title}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="block text-sm font-medium">
-                  Format
-                  <select
-                    value={exportFormat}
-                    onChange={(event) => setExportFormat(event.target.value as ExportFormat)}
-                    className="field-select mt-2"
-                  >
-                    <option value="markdown">Markdown (.md)</option>
-                    <option value="json">JSON (.json)</option>
-                    <option value="csv">CSV (.csv)</option>
-                    <option value="html">HTML (.html)</option>
-                  </select>
-                </label>
-                <Button
-                  onPress={() => void exportConversation()}
-                  isDisabled={isLoading || !conversations.length}
-                >
-                  <Download /> {isLoading ? "Preparing…" : "Download export"}
-                </Button>
-                {!conversations.length && (
-                  <p className="text-sm text-muted-foreground">Run and save a prompt before exporting it.</p>
-                )}
-              </CardContent>
-            </Card>
-          </div>
-        )}
       </div>
     </div>
   )
@@ -492,10 +400,9 @@ export function FeatureWorkspace(props: {
   if (props.view === "Test suites") return <TestSuites providers={props.providers} onRefresh={props.onRefresh} />
   if (props.view === "Evaluations") return <Evaluations conversations={props.conversations} />
   if (props.view === "Safety checks") {
-    return (
-      <SafetyChecks onUsePrompt={(content) => props.onUsePrompt(content, "You are a helpful assistant.")} />
-    )
+    return <SafetyChecks onUsePrompt={(content) => props.onUsePrompt(content, "You are a helpful assistant.")} />
   }
+  if (props.view === "Exports") return <ExportsView conversations={props.conversations} />
   if (props.view === "Cost analytics") return <AnalyticsView />
-  return <FeatureWorkspaceContent {...props} />
+  return <CompareModels {...props} />
 }

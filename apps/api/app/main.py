@@ -62,6 +62,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 DB_PATH = Path(os.getenv("PROMPTDECK_DB_PATH", "./data/promptdeck.db"))
@@ -1143,7 +1144,9 @@ def export_conversation(conversation_id: str, format: Literal["json", "markdown"
     with db_connection() as connection:
         run_rows = connection.execute("SELECT * FROM runs WHERE conversation_id = ? ORDER BY created_at", (conversation_id,)).fetchall()
     runs = [row_to_run(row) for row in run_rows]
-    filename_base = "promptdeck-" + "".join(character if character.isalnum() else "-" for character in conversation.title.lower()).strip("-")[:48]
+    # HTTP headers cannot carry every script, so the file name keeps only plain letters and digits.
+    slug = re.sub(r"[^a-z0-9]+", "-", conversation.title.lower())[:48].strip("-")
+    filename_base = f"promptdeck-{slug or 'conversation'}"
     if format == "json":
         content = json.dumps({"conversation": conversation.model_dump(mode="json"), "runs": [run.model_dump(mode="json") for run in runs]}, indent=2)
         media_type, extension = "application/json", "json"
@@ -1163,9 +1166,9 @@ def export_conversation(conversation_id: str, format: Literal["json", "markdown"
         content, media_type, extension = stream.getvalue(), "text/csv", "csv"
     else:
         messages_html = "".join(f"<article><h2>{html.escape(message.role.title())}{f' · {html.escape(message.model)}' if message.model else ''}</h2><pre>{html.escape(message.content)}</pre></article>" for message in conversation.messages)
-        content = f"<!doctype html><html><head><meta charset='utf-8'><title>{html.escape(conversation.title)}</title><style>body{{font-family:system-ui;max-width:900px;margin:40px auto;padding:0 20px}}article{{border:1px solid #ddd;padding:16px;margin:12px 0}}pre{{white-space:pre-wrap;font:inherit}}</style></head><body><h1>{html.escape(conversation.title)}</h1>{messages_html}</body></html>"
+        content = f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>{html.escape(conversation.title)}</title><style>body{{font:16px/1.65 system-ui,sans-serif;color:#21142a;max-width:720px;margin:48px auto;padding:0 20px}}h1{{font-size:28px;line-height:1.2}}article{{border-top:1px solid #e6dfe9;padding:20px 0}}h2{{font-size:14px;color:#6b5a73;margin:0 0 8px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:0}}</style></head><body><h1>{html.escape(conversation.title)}</h1>{messages_html}</body></html>"
         media_type, extension = "text/html", "html"
-    return Response(content=content, media_type=f"{media_type}; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename_base or "conversation"}.{extension}"'})
+    return Response(content=content, media_type=f"{media_type}; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename_base}.{extension}"'})
 
 
 
