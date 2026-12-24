@@ -1,16 +1,19 @@
 "use client"
 
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react"
-import { Menu, Plus, SlidersHorizontal, X } from "lucide-react"
+import { Download, Menu, PanelRight, Pencil, Pin, Plus, SlidersHorizontal, X } from "lucide-react"
 
-import { AppSidebar } from "@/components/app-sidebar"
+import { AppSidebar, sections } from "@/components/app-sidebar"
 import { AuthGate } from "@/components/auth-gate"
+import { type Command, CommandMenu } from "@/components/command-menu"
 import { FeatureWorkspace, type FeatureView } from "@/components/feature-workspace"
 import { InspectorPanel, type InspectorProps } from "@/components/inspector-panel"
 import { ChatThread, Composer, PlaygroundStart } from "@/components/playground"
+import { RenameDialog, SavePromptDialog } from "@/components/run-dialogs"
 import { Button } from "@/components/ui/button"
 import { ProvidersView, RunHistoryView } from "@/components/workspace-views"
-import { apiFetch, errorText as apiError, type Provider, requestJson, responseError } from "@/lib/api"
+import { apiFetch, downloadRun, errorText as apiError, type Provider, requestJson, responseError } from "@/lib/api"
+import { readPreferences, writePreferences } from "@/lib/preferences"
 import type { Conversation, Message, MetricsSummary, NavigationItem, PromptVariable, RunMetric, UsageToday } from "@/lib/workspace"
 
 const emptySummary: MetricsSummary = {
@@ -26,18 +29,20 @@ export default function Page() {
 }
 
 function Workspace({ onSignOut }: { onSignOut?: () => void }) {
+  // Rendered only after sign-in has been checked in the browser, so storage is available here.
+  const [saved] = useState(readPreferences)
   const [providers, setProviders] = useState<Provider[]>([])
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [summary, setSummary] = useState<MetricsSummary>(emptySummary)
-  const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null)
-  const [model, setModel] = useState("")
+  const [selectedProviderId, setSelectedProviderId] = useState(saved.providerId)
+  const [model, setModel] = useState(saved.model)
   const [conversationId, setConversationId] = useState<string | null>(null)
   const [conversationName, setConversationName] = useState("New run")
   const [messages, setMessages] = useState<Message[]>([])
   const [prompt, setPrompt] = useState("")
-  const [systemPrompt, setSystemPrompt] = useState("You are a helpful assistant. Be direct and concrete.")
-  const [temperature, setTemperature] = useState<number | null>(null)
-  const [chosenMaxTokens, setMaxTokens] = useState(4096)
+  const [systemPrompt, setSystemPrompt] = useState(saved.systemPrompt)
+  const [temperature, setTemperature] = useState(saved.temperature)
+  const [chosenMaxTokens, setMaxTokens] = useState(saved.maxTokens)
   const [usage, setUsage] = useState<UsageToday | null>(null)
   const [lastRun, setLastRun] = useState<RunMetric | null>(null)
   const [feedback, setFeedback] = useState<Record<string, -1 | 1>>({})
@@ -49,10 +54,17 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   const [isNavigationOpen, setIsNavigationOpen] = useState(false)
   const [isInspectorOpen, setIsInspectorOpen] = useState(false)
   const [isVariablePanelOpen, setIsVariablePanelOpen] = useState(false)
+  const [isPanelOpen, setIsPanelOpen] = useState(saved.isPanelOpen)
+  const [menu, setMenu] = useState<"all" | "templates" | null>(null)
+  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null)
+  const [promptToSave, setPromptToSave] = useState<string | null>(null)
+  const [isEditingLast, setIsEditingLast] = useState(false)
   const [variables, setVariables] = useState<PromptVariable[]>([])
   const [apiOnline, setApiOnline] = useState<boolean | null>(null)
 
   const abortControllerRef = useRef<AbortController | null>(null)
+  // The thread as it was before a turn was replaced, to restore if the new run produces nothing.
+  const beforeReplaceRef = useRef<Message[] | null>(null)
 
   const provider = useMemo(
     () =>
@@ -83,6 +95,11 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
       ])
       if (providerResult.status === "fulfilled") {
         setProviders(providerResult.value)
+        // A remembered model belongs to its provider, so drop both once that provider is gone.
+        if (selectedProviderId && !providerResult.value.some((item) => item.id === selectedProviderId && item.configured)) {
+          setSelectedProviderId(null)
+          setModel("")
+        }
         setApiOnline(true)
       } else {
         setApiOnline(false)
@@ -102,6 +119,7 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
     const initialLoad = window.setTimeout(() => void refreshControlPlane(), 0)
     return () => window.clearTimeout(initialLoad)
     // The control-plane state is loaded once; subsequent runs call this function explicitly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -120,6 +138,27 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
     return () => window.removeEventListener("keydown", closeDrawers)
   }, [])
 
+  useEffect(() => {
+    writePreferences({
+      providerId: provider?.id ?? selectedProviderId,
+      model,
+      temperature,
+      maxTokens: chosenMaxTokens,
+      systemPrompt,
+      isPanelOpen,
+    })
+  }, [provider, selectedProviderId, model, temperature, chosenMaxTokens, systemPrompt, isPanelOpen])
+
+  useEffect(() => {
+    function openMenu(event: KeyboardEvent) {
+      if (event.key.toLowerCase() !== "k" || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
+      event.preventDefault()
+      setMenu((current) => (current ? null : document.querySelector("dialog[open]") ? null : "all"))
+    }
+    window.addEventListener("keydown", openMenu)
+    return () => window.removeEventListener("keydown", openMenu)
+  }, [])
+
   function startNewRun() {
     if (isStreaming) {
       stopStream()
@@ -129,6 +168,7 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
     setMessages([])
     setLastRun(null)
     setPrompt("")
+    setIsEditingLast(false)
     setNotice(null)
   }
 
@@ -144,6 +184,8 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   }
 
   async function loadConversation(id: string) {
+    if (isStreaming) stopStream()
+    if (isEditingLast) cancelEdit()
     try {
       const response = await apiFetch(`/api/conversations/${id}`)
       if (!response.ok) throw new Error("Unable to load this run history.")
@@ -172,11 +214,29 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
       if (conversationId === id) {
         startNewRun()
       }
-      setNotice("Run deleted from local history.")
+      setNotice("Run deleted.")
       void refreshControlPlane()
     } catch (error) {
       setNotice(apiError(error))
     }
+  }
+
+  async function updateConversation(id: string, change: { title?: string; pinned?: boolean }) {
+    const updated = await requestJson<Conversation>(`/api/conversations/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(change),
+    })
+    if (conversationId === id) setConversationName(updated.title)
+    void refreshControlPlane()
+  }
+
+  function togglePin(conversation: Conversation) {
+    updateConversation(conversation.id, { pinned: !conversation.pinned }).catch((error) => setNotice(apiError(error)))
+  }
+
+  function exportRun(id: string) {
+    downloadRun(id, "markdown").catch((error) => setNotice(apiError(error)))
   }
 
   async function copyMessage(message: Message) {
@@ -212,44 +272,43 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
     setNotice(null)
   }
 
-  function extractVariablesFromPrompt() {
-    const combined = `${systemPrompt} ${prompt}`
-    const regex = /\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}/g
-    const detected = new Set<string>()
-    let match: RegExpExecArray | null
-    while ((match = regex.exec(combined)) !== null) {
-      if (match[1].trim()) {
-        detected.add(match[1].trim())
-      }
-    }
-    if (detected.size === 0) {
-      setNotice("No variable tags found in prompt or system instruction. Use {{variable_name}}.")
-      return
-    }
-    const existingNames = new Set(variables.map((v) => v.name.trim()))
-    const newVariables: PromptVariable[] = []
-    for (const name of detected) {
-      if (!existingNames.has(name)) {
-        newVariables.push({
-          id: `variable-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          name,
-          value: "",
-        })
-      }
-    }
-    if (newVariables.length > 0) {
-      setVariables((current) => [...current, ...newVariables])
-      setNotice(`Detected and added ${newVariables.length} prompt variable${newVariables.length > 1 ? "s" : ""}.`)
-    } else {
-      setNotice("All detected variables are already listed.")
-    }
+  /** Lists every {{name}} in the text that is not listed yet. Returns how many names the text has. */
+  function addVariablesFrom(text: string) {
+    const names = new Set(Array.from(text.matchAll(/\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}/g), (match) => match[1]))
+    if (!names.size) return 0
+    setVariables((current) => {
+      const listed = new Set(current.map((item) => item.name.trim()))
+      const added = [...names].filter((name) => !listed.has(name))
+      return [...current, ...added.map((name) => ({ id: `variable-${name}-${Date.now()}`, name, value: "" }))]
+    })
     setIsVariablePanelOpen(true)
+    return names.size
+  }
+
+  function extractVariablesFromPrompt() {
+    if (!addVariablesFrom(`${systemPrompt} ${prompt}`)) {
+      setNotice("No variables found. Write one as {{name}} in the prompt or system instruction.")
+    }
+  }
+
+  function loadPrompt(content: string, nextSystemPrompt: string) {
+    setPrompt(content)
+    setSystemPrompt(nextSystemPrompt)
+    setIsEditingLast(false)
+    setActiveNav("Playground")
+    addVariablesFrom(`${nextSystemPrompt} ${content}`)
+    window.setTimeout(() => document.getElementById("prompt")?.focus(), 0)
+  }
+
+  function cancelEdit() {
+    setIsEditingLast(false)
+    setPrompt("")
   }
 
   function interpolateTemplate(template: string) {
     return template.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (placeholder, name: string) => {
       const variable = variables.find((item) => item.name.trim() === name.trim())
-      return variable?.value ?? placeholder
+      return variable?.value || placeholder
     })
   }
 
@@ -259,12 +318,14 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
       abortControllerRef.current = null
     }
     setIsStreaming(false)
+    const before = beforeReplaceRef.current
+    beforeReplaceRef.current = null
     setMessages((current) =>
-      current.map((message) =>
-        message.status === "streaming" ? { ...message, status: "stopped" } : message
-      )
+      before && !current.at(-1)?.content
+        ? before
+        : current.map((message) => (message.status === "streaming" ? { ...message, status: "stopped" } : message))
     )
-    setNotice("Run stopped. The partial response is saved.")
+    setNotice(before ? "Run stopped." : "Run stopped. The partial response is saved.")
     // The API records the partial run once it sees the disconnect.
     window.setTimeout(() => void refreshControlPlane(), 600)
   }
@@ -272,17 +333,39 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const input = interpolateTemplate(prompt).trim()
+    const blank = input.match(/\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}/)
+    if (blank && variables.some((item) => item.name.trim() === blank[1])) {
+      setIsVariablePanelOpen(true)
+      setNotice(`Fill in "${blank[1]}" before running, or remove it from the list to send it as written.`)
+      return
+    }
+    await runPrompt(input, isEditingLast)
+  }
+
+  function regenerate() {
+    const last = messages.findLast((message) => message.role === "user")
+    if (last) void runPrompt(last.content, true)
+  }
+
+  async function runPrompt(input: string, replaceLast: boolean) {
     const resolvedSystemPrompt = interpolateTemplate(systemPrompt)
     if (!input || !provider || !model || isStreaming) return
 
+    const lastPrompt = replaceLast ? messages.findLastIndex((message) => message.role === "user") : -1
+    // A turn the API refused was never saved, so there is nothing to replace on the server.
+    const isSaved = lastPrompt >= 0 && !messages[lastPrompt].id.startsWith("user-")
+    const before = lastPrompt >= 0 ? messages : null
+    beforeReplaceRef.current = before
+
     const userMessage: Message = { id: `user-${Date.now()}`, role: "user", content: input, status: "complete" }
     const assistantId = `assistant-${Date.now()}`
-    setMessages((current) => [
-      ...current,
+    setMessages([
+      ...(lastPrompt >= 0 ? messages.slice(0, lastPrompt) : messages),
       userMessage,
       { id: assistantId, role: "assistant", content: "", model, status: "streaming" },
     ])
-    setPrompt("")
+    if (!replaceLast || isEditingLast) setPrompt("")
+    setIsEditingLast(false)
     setNotice(null)
     setIsStreaming(true)
 
@@ -302,6 +385,7 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
           temperature,
           max_tokens: maxTokens,
           conversation_id: conversationId,
+          replace_message_id: isSaved ? messages[lastPrompt].id : null,
         }),
       })
       if (!response.ok || !response.body) {
@@ -328,11 +412,18 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
             conversation_id?: string
             title?: string
             truncated?: boolean
+            prompt_id?: string
             metrics?: RunMetric
           }
           if (payload.type === "start") {
             setConversationId(payload.conversation_id ?? null)
             setConversationName(payload.title ?? "Untitled run")
+            const promptId = payload.prompt_id
+            if (promptId) {
+              setMessages((current) =>
+                current.map((message) => (message.id === userMessage.id ? { ...message, id: promptId } : message))
+              )
+            }
           }
           if (payload.type === "token") {
             answer += payload.content ?? ""
@@ -364,7 +455,9 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
       const message = apiError(error)
       setNotice(message)
       setMessages((current) =>
-        current.map((item) => (item.id === assistantId ? { ...item, content: message, status: "error" } : item))
+        before && isSaved
+          ? before
+          : current.map((item) => (item.id === assistantId ? { ...item, content: message, status: "error" } : item))
       )
       void refreshControlPlane()
     } finally {
@@ -399,10 +492,28 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
     conversationId,
     conversations,
     onNavigate: navigate,
+    onSearch: () => {
+      setIsNavigationOpen(false)
+      setMenu("all")
+    },
     onOpenConversation: (id: string) => void openConversation(id),
     onStartNewRun: openNewRun,
     onDeleteConversation: (id: string) => void deleteConversation(id),
   }
+
+  const commands: Command[] = [
+    { id: "command-new", group: "Actions", label: "New run", icon: Plus, run: openNewRun },
+    ...sections.flatMap((section) =>
+      section.items.map(({ label, name, icon }) => ({
+        id: `command-${label.replaceAll(" ", "-")}`,
+        group: "Go to",
+        label: name ?? label,
+        icon,
+        run: () => navigate(label),
+      }))
+    ),
+  ]
+  const openRun = conversations.find((conversation) => conversation.id === conversationId)
 
   const isPlayground = activeNav === "Playground"
   const needsProvider = apiOnline === true && !provider
@@ -421,13 +532,29 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
           <p className="min-w-0 flex-1 truncate font-semibold">{isPlayground ? conversationName : "PromptDeck"}</p>
           {isPlayground && (
             <>
+              {openRun && (
+                <>
+                  <Button variant="ghost" size="icon-sm" onPress={() => togglePin(openRun)} aria-label="Pin run" aria-pressed={openRun.pinned} className={openRun.pinned ? "text-primary" : ""}>
+                    <Pin className={openRun.pinned ? "fill-current" : ""} />
+                  </Button>
+                  <Button variant="ghost" size="icon-sm" onPress={() => setRenaming(openRun)} aria-label="Rename run">
+                    <Pencil />
+                  </Button>
+                  <Button variant="ghost" size="icon-sm" className="max-sm:hidden" onPress={() => exportRun(openRun.id)} aria-label="Download as Markdown">
+                    <Download />
+                  </Button>
+                </>
+              )}
               {messages.length > 0 && (
-                <Button variant="ghost" size="sm" onPress={startNewRun}>
-                  <Plus /> New run
+                <Button variant="ghost" size="sm" onPress={startNewRun} aria-label="New run">
+                  <Plus /> <span className="max-sm:hidden">New run</span>
                 </Button>
               )}
-              <Button variant="outline" size="sm" className="xl:hidden" onPress={() => setIsInspectorOpen(true)}>
-                <SlidersHorizontal /> Settings
+              <Button variant="outline" size="sm" className="xl:hidden" onPress={() => setIsInspectorOpen(true)} aria-label="Settings">
+                <SlidersHorizontal /> <span className="max-sm:hidden">Settings</span>
+              </Button>
+              <Button variant="ghost" size="icon-sm" className="max-xl:hidden" onPress={() => setIsPanelOpen(!isPanelOpen)} aria-label="Settings panel" aria-pressed={isPanelOpen}>
+                <PanelRight />
               </Button>
             </>
           )}
@@ -445,12 +572,19 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
                     onCopy={(message) => void copyMessage(message)}
                     onReuse={setPrompt}
                     onFeedback={(runId, rating) => void submitRunFeedback(runId, rating)}
+                    canChangeLast={!isStreaming && Boolean(provider && model)}
+                    onRegenerate={regenerate}
+                    onEditLast={() => {
+                      setPrompt(messages.findLast((message) => message.role === "user")?.content ?? "")
+                      setIsEditingLast(true)
+                      document.getElementById("prompt")?.focus()
+                    }}
+                    onSavePrompt={setPromptToSave}
                   />
                 ) : (
                   <PlaygroundStart
                     onPick={(value) => {
-                      setPrompt(value)
-                      document.getElementById("prompt")?.focus()
+                      loadPrompt(value, systemPrompt)
                     }}
                   />
                 )}
@@ -482,9 +616,13 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
                 isVariablePanelOpen={isVariablePanelOpen}
                 setIsVariablePanelOpen={setIsVariablePanelOpen}
                 onDetectVariables={extractVariablesFromPrompt}
+                onOpenTemplates={() => setMenu("templates")}
+                onSavePrompt={() => setPromptToSave(prompt)}
+                isEditing={isEditingLast}
+                onCancelEdit={cancelEdit}
               />
             </section>
-            <aside className="hidden w-80 shrink-0 overflow-y-auto border-l xl:block" aria-label="Run settings">
+            <aside className={`hidden w-80 shrink-0 overflow-y-auto border-l ${isPanelOpen ? "xl:block" : ""}`} aria-label="Run settings">
               <InspectorPanel {...inspectorProps} />
             </aside>
           </div>
@@ -496,6 +634,9 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
             onRefresh={() => void refreshControlPlane()}
             onOpen={(id) => void openConversation(id)}
             onDelete={(id) => void deleteConversation(id)}
+            onRename={setRenaming}
+            onPin={togglePin}
+            onExport={exportRun}
           />
         ) : activeNav === "Providers" ? (
           <ProvidersView
@@ -513,12 +654,7 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
             providers={providers}
             conversations={conversations}
             onRefresh={refreshControlPlane}
-            onUsePrompt={(content, resolvedSystemPrompt) => {
-              setPrompt(content)
-              setSystemPrompt(resolvedSystemPrompt)
-              setActiveNav("Playground")
-              setNotice("Prompt loaded into the playground.")
-            }}
+            onUsePrompt={loadPrompt}
           />
         )}
       </div>
@@ -530,6 +666,33 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
             <X className="size-4" />
           </button>
         </div>
+      )}
+
+      {menu && (
+        <CommandMenu
+          key={menu}
+          commands={commands}
+          conversations={conversations}
+          templatesOnly={menu === "templates"}
+          onOpenConversation={(id) => void openConversation(id)}
+          onUseTemplate={loadPrompt}
+          onClose={() => setMenu(null)}
+        />
+      )}
+      {renaming && (
+        <RenameDialog
+          title={renaming.title}
+          onClose={() => setRenaming(null)}
+          onRename={(title) => updateConversation(renaming.id, { title })}
+        />
+      )}
+      {promptToSave !== null && (
+        <SavePromptDialog
+          content={promptToSave}
+          systemPrompt={systemPrompt}
+          onClose={() => setPromptToSave(null)}
+          onSaved={(title) => setNotice(`Saved "${title}" to the prompt library.`)}
+        />
       )}
 
       {isNavigationOpen && (

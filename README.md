@@ -162,14 +162,16 @@ pytest
 - 🤖 Multi-provider chat (OpenAI, Gemini, Claude, Groq, and Ollama via LiteLLM) with live model lists
 - ⚡ Prompt playground — markdown replies, syntax highlighting, variables, temperature/token controls
 - 🔥 Streaming responses with multi-turn context
-- 💬 Conversation history with search
+- 💬 Conversation history with search, rename, pin and download
+- 🔁 Regenerate a reply, or edit your last prompt and run it again
+- ⌨️ Command menu (Ctrl+K or ⌘K) for screens, runs and templates
 - 🔐 Server-side API keys, read from the environment
 - 🔑 Password sign-in for deployed copies
 - 🚦 Daily, per-minute and per-run usage limits, plus an allowed-models list
 - 🌙 Dark/light mode, responsive UI
 - 🔀 Side-by-side model comparison with stored response, latency, token, and cost data
 - 📚 Reusable prompt library with categories, tags, immutable revisions, and rollback
-- 💰 Cost analytics per provider/model across playground runs and comparisons
+- 💰 Daily usage and cost trends, plus a breakdown by model, across runs, comparisons and test suites
 - 📝 Assertion-based response evaluations (contains, absence, exact match, JSON validity, and length)
 - 🧪 Reusable batch test suites with per-case assertions, persisted outcomes, and pass-rate gates
 - 👍 Human feedback controls for completed prompt runs
@@ -177,7 +179,7 @@ pytest
 - 📤 Conversation exports in Markdown, JSON, CSV, and HTML
 
 **Planned (v0.4+):**
-- 📊 Expanded analytics dashboard (usage trends, success/error rate, response-time charts)
+- 📊 Response-time charts
 - 📈 Advanced automated evaluations — hallucination detection, groundedness, toxicity, and faithfulness
 - 📄 PDF reports and batch evaluation exports
 - 🔌 LangGraph workflows, MCP support, plugin system

@@ -1,7 +1,7 @@
 "use client"
 
 import { type FormEvent, useEffect, useRef } from "react"
-import { ArrowUp, Check, Copy, CornerDownLeft, Plus, Square, ThumbsDown, ThumbsUp, Variable, Wand2, X } from "lucide-react"
+import { ArrowUp, BookmarkPlus, BookOpen, Check, Copy, CornerDownLeft, Pencil, Plus, RefreshCw, Square, ThumbsDown, ThumbsUp, Variable, Wand2, X } from "lucide-react"
 
 import { MarkdownMessage } from "@/components/markdown-message"
 import { Button } from "@/components/ui/button"
@@ -65,6 +65,10 @@ export function ChatThread({
   onCopy,
   onReuse,
   onFeedback,
+  canChangeLast,
+  onRegenerate,
+  onEditLast,
+  onSavePrompt,
 }: {
   messages: Message[]
   copiedId: string | null
@@ -72,7 +76,14 @@ export function ChatThread({
   onCopy: (message: Message) => void
   onReuse: (content: string) => void
   onFeedback: (runId: string, rating: -1 | 1) => void
+  canChangeLast: boolean
+  onRegenerate: () => void
+  onEditLast: () => void
+  onSavePrompt: (content: string) => void
 }) {
+  const lastPromptId = messages.findLast((message) => message.role === "user")?.id
+  const lastId = messages.at(-1)?.id
+
   const endRef = useRef<HTMLDivElement>(null)
   const count = messages.length
   const lastLength = messages.at(-1)?.content.length ?? 0
@@ -94,9 +105,25 @@ export function ChatThread({
       {messages.map((message) => {
         if (message.role === "user") {
           return (
-            <article key={message.id} className="flex justify-end">
+            <article key={message.id} className="group/turn -mb-5 flex flex-col items-end">
               <div className="max-w-[85%] rounded-2xl rounded-br-md bg-accent px-4 py-3 break-words whitespace-pre-wrap text-accent-foreground">
                 {message.content}
+              </div>
+              <div className="mt-1 flex text-muted-foreground transition-opacity group-focus-within/turn:opacity-100 group-hover/turn:opacity-100 lg:opacity-0">
+                {message.id === lastPromptId && canChangeLast && (
+                  <TooltipTrigger>
+                    <Button variant="ghost" size="icon-xs" onPress={onEditLast} aria-label="Edit and run again">
+                      <Pencil />
+                    </Button>
+                    <Tooltip>Edit and run again</Tooltip>
+                  </TooltipTrigger>
+                )}
+                <TooltipTrigger>
+                  <Button variant="ghost" size="icon-xs" onPress={() => onSavePrompt(message.content)} aria-label="Save to prompt library">
+                    <BookmarkPlus />
+                  </Button>
+                  <Tooltip>Save to prompt library</Tooltip>
+                </TooltipTrigger>
               </div>
             </article>
           )
@@ -121,6 +148,11 @@ export function ChatThread({
                 <span className="size-2 animate-pulse rounded-full bg-primary" /> Waiting for the model
               </p>
             )}
+            {message.id === lastId && canChangeLast && (message.status === "error" || !message.content) && (
+              <Button variant="outline" size="sm" className="mt-3" onPress={onRegenerate}>
+                <RefreshCw /> Try again
+              </Button>
+            )}
             {message.content && message.status !== "streaming" && message.status !== "error" && (
               <div className="mt-3 flex flex-wrap items-center gap-1 text-muted-foreground">
                 <TooltipTrigger>
@@ -135,6 +167,14 @@ export function ChatThread({
                   </Button>
                   <Tooltip>Use as prompt</Tooltip>
                 </TooltipTrigger>
+                {message.id === lastId && canChangeLast && (
+                  <TooltipTrigger>
+                    <Button variant="ghost" size="icon-xs" onPress={onRegenerate} aria-label="Regenerate reply">
+                      <RefreshCw />
+                    </Button>
+                    <Tooltip>Regenerate with the current settings</Tooltip>
+                  </TooltipTrigger>
+                )}
                 {run && (
                   <>
                     <Button
@@ -186,6 +226,10 @@ export function Composer({
   isVariablePanelOpen,
   setIsVariablePanelOpen,
   onDetectVariables,
+  onOpenTemplates,
+  onSavePrompt,
+  isEditing,
+  onCancelEdit,
 }: {
   prompt: string
   setPrompt: (value: string) => void
@@ -199,6 +243,10 @@ export function Composer({
   isVariablePanelOpen: boolean
   setIsVariablePanelOpen: (open: boolean) => void
   onDetectVariables: () => void
+  onOpenTemplates: () => void
+  onSavePrompt: () => void
+  isEditing: boolean
+  onCancelEdit: () => void
 }) {
   function updateVariable(id: string, field: "name" | "value", value: string) {
     setVariables((current) => current.map((item) => (item.id === id ? { ...item, [field]: value } : item)))
@@ -207,6 +255,14 @@ export function Composer({
   return (
     <form onSubmit={onSubmit} className="px-4 pb-4 sm:px-8 sm:pb-6">
       <div className="mx-auto max-w-3xl rounded-2xl border border-input bg-card shadow-[0_6px_24px_-12px_rgb(43_10_58/0.35)] transition-colors focus-within:border-ring">
+        {isEditing && (
+          <div className="flex items-center justify-between gap-3 border-b py-2 pr-2.5 pl-4 text-sm">
+            <p>Editing your last prompt. Its reply will be replaced.</p>
+            <Button type="button" variant="ghost" size="sm" onPress={onCancelEdit}>
+              Cancel
+            </Button>
+          </div>
+        )}
         {isVariablePanelOpen && (
           <div className="border-b p-4">
             <div className="flex items-start justify-between gap-3">
@@ -255,11 +311,19 @@ export function Composer({
           aria-label="Prompt"
           className="field-sizing-content block max-h-60 min-h-14 w-full resize-none bg-transparent px-4 pt-4 pb-1 leading-6 outline-none placeholder:text-muted-foreground"
         />
-        <div className="flex items-center gap-2 p-2.5">
-          <Button type="button" variant="ghost" size="sm" onPress={() => setIsVariablePanelOpen(!isVariablePanelOpen)} aria-expanded={isVariablePanelOpen}>
-            <Variable /> Variables{variables.length > 0 && ` (${variables.length})`}
+        <div className="flex items-center gap-1 p-2.5">
+          <Button type="button" variant="ghost" size="sm" onPress={onOpenTemplates} aria-label="Templates">
+            <BookOpen /> <span className="max-sm:hidden">Templates</span>
           </Button>
-          <span className="min-w-0 flex-1 truncate text-right font-mono text-[13px] text-muted-foreground">{modelLabel}</span>
+          <Button type="button" variant="ghost" size="sm" onPress={() => setIsVariablePanelOpen(!isVariablePanelOpen)} aria-expanded={isVariablePanelOpen} aria-label="Variables">
+            <Variable /> <span className="max-sm:hidden">Variables</span>{variables.length > 0 && ` (${variables.length})`}
+          </Button>
+          {prompt.trim() && !isEditing && (
+            <Button type="button" variant="ghost" size="sm" onPress={onSavePrompt} aria-label="Save to prompt library">
+              <BookmarkPlus /> <span className="max-sm:hidden">Save</span>
+            </Button>
+          )}
+          <span className="mr-1 min-w-0 flex-1 truncate text-right font-mono text-[13px] text-muted-foreground">{modelLabel}</span>
           {isStreaming ? (
             <Button type="button" onPress={onStop} aria-label="Stop" size="icon">
               <Square className="size-3.5 fill-current" />
