@@ -27,7 +27,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip"
-import { API_URL, errorText, type Provider, requestJson } from "@/lib/api"
+import { apiFetch, errorText, type Provider, requestJson } from "@/lib/api"
 
 export type FeatureView = "Compare models" | "Prompt library" | "Cost analytics" | "Evaluations" | "Exports" | QualityView
 
@@ -419,7 +419,7 @@ function FeatureWorkspaceContent({
     }
     setIsLoading(true)
     try {
-      const response = await fetch(`${API_URL}/api/exports/conversations/${exportConversationId}?format=${exportFormat}`)
+      const response = await apiFetch(`/api/exports/conversations/${exportConversationId}?format=${exportFormat}`)
       if (!response.ok) throw new Error("The selected run could not be exported.")
       const blob = await response.blob()
       const url = URL.createObjectURL(blob)

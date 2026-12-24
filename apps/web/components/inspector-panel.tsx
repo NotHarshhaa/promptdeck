@@ -7,7 +7,7 @@ import { Slider } from "@/components/ui/slider"
 import { Textarea } from "@/components/ui/textarea"
 import type { Provider } from "@/lib/api"
 import { formatCost, formatLatency, formatTokens } from "@/lib/format"
-import type { RunMetric } from "@/lib/workspace"
+import type { RunMetric, UsageToday } from "@/lib/workspace"
 
 export type InspectorProps = {
   providers: Provider[]
@@ -22,6 +22,24 @@ export type InspectorProps = {
   systemPrompt: string
   setSystemPrompt: (value: string) => void
   lastRun: RunMetric | null
+  usage: UsageToday | null
+}
+
+function UsageBar({ label, used, limit }: { label: string; used: number; limit: number }) {
+  const share = Math.min(100, (used / limit) * 100)
+  return (
+    <div>
+      <div className="flex justify-between gap-3">
+        <span className="text-muted-foreground">{label}</span>
+        <span className="font-medium tabular-nums">
+          {formatTokens(used)} of {formatTokens(limit)}
+        </span>
+      </div>
+      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-secondary" aria-hidden>
+        <div className={`h-full rounded-full ${share >= 90 ? "bg-destructive" : "bg-primary"}`} style={{ width: `${share}%` }} />
+      </div>
+    </div>
+  )
 }
 
 export function InspectorPanel({
@@ -37,8 +55,10 @@ export function InspectorPanel({
   systemPrompt,
   setSystemPrompt,
   lastRun,
+  usage,
 }: InspectorProps) {
   const systemId = useId()
+  const tokenCap = usage?.max_output_tokens || 32768
   const stats = lastRun && [
     ["Response time", formatLatency(lastRun.latency_ms)],
     ["Prompt tokens", formatTokens(lastRun.prompt_tokens)],
@@ -105,16 +125,30 @@ export function InspectorPanel({
           <h2 className="font-semibold">Maximum tokens</h2>
           <span className="text-muted-foreground tabular-nums">{maxTokens.toLocaleString("en")}</span>
         </div>
-        <Slider
-          aria-label="Maximum tokens"
-          minValue={1024}
-          maxValue={32768}
-          step={1024}
-          value={maxTokens}
-          onChange={(value) => setMaxTokens(Number(value))}
-          className="mt-4"
-        />
+        {tokenCap > 1024 && (
+          <Slider
+            aria-label="Maximum tokens"
+            minValue={1024}
+            maxValue={tokenCap}
+            step={1024}
+            value={maxTokens}
+            onChange={(value) => setMaxTokens(Number(value))}
+            className="mt-4"
+          />
+        )}
       </section>
+
+      {usage && (usage.daily_runs > 0 || usage.daily_tokens > 0) && (
+        <section className="space-y-3 text-sm">
+          <h2 className="font-semibold">Used today</h2>
+          {usage.daily_runs > 0 && <UsageBar label="Runs" used={usage.runs} limit={usage.daily_runs} />}
+          {usage.daily_tokens > 0 && <UsageBar label="Tokens" used={usage.tokens} limit={usage.daily_tokens} />}
+          <p className="text-[13px] text-muted-foreground">
+            Shared by everyone. Resets at{" "}
+            {new Date(usage.resets_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}.
+          </p>
+        </section>
+      )}
 
       {stats && (
         <section className="rounded-xl bg-muted p-4">

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from app import main, providers
 
-client = TestClient(main.app)
+client = TestClient(main.app, base_url="http://localhost:8000")
 
 
 def chunk(content=None, finish_reason=None, usage=None):
@@ -96,7 +96,9 @@ def test_stopped_stream_keeps_partial_reply(provider_calls):
     request = main.ChatRequest(provider="anthropic", model="claude-opus-5-6", prompt="hi", conversation_id=conversation.id)
 
     async def stop_after_first_token():
-        stream = main.stream_response(request, conversation, main.PROVIDER_BY_ID["anthropic"], [{"role": "user", "content": "hi"}])
+        messages = [{"role": "user", "content": "hi"}]
+        [reservation] = main.meter.reserve([("anthropic", request.model, messages)], request.max_tokens)
+        stream = main.stream_response(reservation, request, conversation, main.PROVIDER_BY_ID["anthropic"], messages)
         await anext(stream)
         await anext(stream)
         await stream.aclose()

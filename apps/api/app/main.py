@@ -17,8 +17,9 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.responses import Response, StreamingResponse
 
@@ -26,6 +27,8 @@ from starlette.responses import Response, StreamingResponse
 for env_directory in (Path.cwd(), *Path(__file__).resolve().parents):
     load_dotenv(env_directory / ".env")
 
+from app.auth import AuthMiddleware, auth  # noqa: E402
+from app.limits import LimitReached, Limits, UsageMeter, resets_at  # noqa: E402
 from app.providers import (  # noqa: E402
     PROVIDER_BY_ID,
     PROVIDER_SPECS,
@@ -35,7 +38,6 @@ from app.providers import (  # noqa: E402
     choose_default_model,
     discover_models,
     estimate_cost_usd,
-    stream_completion,
 )
 
 app = FastAPI(
@@ -51,6 +53,8 @@ allowed_origins = [
     if origin.strip()
 ] or ["http://localhost:3000", "http://127.0.0.1:3000"]
 
+# Added before CORS so that CORS wraps it: the browser can then read a 401 and show the sign-in screen.
+app.add_middleware(AuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
@@ -65,6 +69,12 @@ DB_PATH = Path(os.getenv("PROMPTDECK_DB_PATH", "./data/promptdeck.db"))
 
 # Bounds parallel provider calls in a suite run so a large suite does not trip rate limits.
 MAX_PARALLEL_CASES = 5
+
+
+@app.exception_handler(LimitReached)
+async def limit_reached(_: Request, error: LimitReached) -> JSONResponse:
+    headers = {"Retry-After": str(error.retry_after)} if error.retry_after else None
+    return JSONResponse({"detail": str(error)}, status_code=error.status_code, headers=headers)
 
 
 class Provider(BaseModel):
@@ -600,7 +610,7 @@ def empty_response_error(usage: RunUsage) -> str:
     return f"The model returned no text (finish reason: {usage.finish_reason or 'not reported'})."
 
 
-async def execute_prompt(spec: ProviderSpec, model: str, system_prompt: str, prompt: str, temperature: float | None, max_tokens: int) -> Execution:
+async def execute_prompt(reservation: int, spec: ProviderSpec, model: str, system_prompt: str, prompt: str, temperature: float | None, max_tokens: int) -> Execution:
     """Run one prompt to completion, reporting provider failures in the result."""
     messages = build_chat_messages(system_prompt, [], prompt)
     usage = RunUsage()
@@ -608,7 +618,7 @@ async def execute_prompt(spec: ProviderSpec, model: str, system_prompt: str, pro
     error_text: str | None = None
     started_at = time.perf_counter()
     try:
-        async for token in stream_completion(spec, model, messages, max_tokens, temperature, usage):
+        async for token in meter.stream(reservation, spec, model, messages, max_tokens, temperature, usage):
             text += token
         if not text.strip():
             error_text = empty_response_error(usage)
@@ -620,7 +630,7 @@ async def execute_prompt(spec: ProviderSpec, model: str, system_prompt: str, pro
     return Execution(text.strip(), latency_ms, prompt_tokens, completion_tokens, token_source, cost, error_text)
 
 
-async def stream_response(request: ChatRequest, conversation: Conversation, spec: ProviderSpec, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+async def stream_response(reservation: int, request: ChatRequest, conversation: Conversation, spec: ProviderSpec, messages: list[dict[str, str]]) -> AsyncIterator[str]:
     started_at = time.perf_counter()
     text = ""
     usage = RunUsage()
@@ -633,7 +643,7 @@ async def stream_response(request: ChatRequest, conversation: Conversation, spec
         prompt_tokens, completion_tokens, token_source = resolve_tokens(usage, messages, text)
         return persist_run(conversation.id, request, status, latency_ms, prompt_tokens, completion_tokens, token_source)
 
-    source = stream_completion(spec, request.model, messages, request.max_tokens, request.temperature, usage)
+    source = meter.stream(reservation, spec, request.model, messages, request.max_tokens, request.temperature, usage)
     try:
         # Sent first so a run that is stopped or fails can still be continued in the same conversation.
         yield sse({"type": "start", "conversation_id": conversation.id, "title": conversation.title})
@@ -676,8 +686,8 @@ def append_prompt_revision(connection: sqlite3.Connection, prompt_id: str, versi
     connection.execute("INSERT INTO prompt_revisions (id, prompt_id, version, content, system_prompt, change_note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (str(uuid4()), prompt_id, version, content, system_prompt, change_note, now_string()))
 
 
-async def run_comparison_target(comparison_id: str, payload: ComparisonCreate, target: ComparisonTarget) -> ComparisonResult:
-    run = await execute_prompt(PROVIDER_BY_ID[target.provider], target.model, payload.system_prompt, payload.prompt, payload.temperature, payload.max_tokens)
+async def run_comparison_target(reservation: int, comparison_id: str, payload: ComparisonCreate, target: ComparisonTarget) -> ComparisonResult:
+    run = await execute_prompt(reservation, PROVIDER_BY_ID[target.provider], target.model, payload.system_prompt, payload.prompt, payload.temperature, payload.max_tokens)
     return ComparisonResult(id=str(uuid4()), comparison_id=comparison_id, provider=target.provider, model=target.model, response=run.text, status="error" if run.error else "complete", latency_ms=run.latency_ms, prompt_tokens=run.prompt_tokens, completion_tokens=run.completion_tokens, cost_usd=run.cost_usd, token_source=run.token_source, error=run.error, created_at=now_string())
 
 
@@ -705,11 +715,40 @@ def evaluate_assertion(output: str, assertion: EvaluationAssertion) -> tuple[boo
 
 
 initialize_database()
+meter = UsageMeter(db_connection, Limits.from_environment())
 
 
 @app.get("/health", tags=["system"])
 def health() -> dict[str, str]:
-    return {"status": "ok", "service": "promptdeck-api", "database": str(DB_PATH)}
+    return {"status": "ok", "service": "promptdeck-api"}
+
+
+class SignInRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=1000)
+
+
+@app.get("/api/session", tags=["session"])
+def get_session(request: Request) -> dict[str, str | None]:
+    access = auth.access(request.headers)
+    return {"access": access, "detail": auth.locked_reason if access == "locked" else None}
+
+
+@app.post("/api/session", tags=["session"])
+def sign_in(payload: SignInRequest, request: Request) -> dict[str, str]:
+    access = auth.access(request.headers)
+    if access == "locked":
+        raise HTTPException(status_code=503, detail=auth.locked_reason)
+    if access == "open":
+        raise HTTPException(status_code=409, detail="This API does not use a password.")
+    if wait := auth.seconds_until_retry():
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many wrong passwords. Try again in {wait} seconds.",
+            headers={"Retry-After": str(wait)},
+        )
+    if not auth.check_password(payload.password):
+        raise HTTPException(status_code=401, detail="That password is not correct.")
+    return {"token": auth.issue()}
 
 
 @app.get("/api/providers", response_model=list[Provider], tags=["providers"])
@@ -723,7 +762,12 @@ async def list_provider_models(provider_id: str, refresh: bool = False) -> Provi
     try:
         models = await discover_models(spec, refresh)
     except ModelDiscoveryError as error:
-        return ProviderModels(provider=spec.id, models=[], default_model=spec.default_model, error=str(error))
+        allowed = meter.limits.allowed_for(spec.id)
+        return ProviderModels(provider=spec.id, models=allowed, default_model=choose_default_model(spec, allowed), error=str(error))
+    if meter.limits.allowed_models:
+        models = [model for model in models if meter.limits.allows(spec.id, model)]
+        if not models:
+            return ProviderModels(provider=spec.id, models=[], default_model=None, error=f"No {spec.name} models are allowed here.")
     return ProviderModels(provider=spec.id, models=models, default_model=choose_default_model(spec, models))
 
 
@@ -732,6 +776,24 @@ def metrics_summary() -> MetricsSummary:
     with db_connection() as connection:
         row = connection.execute("""SELECT COUNT(*) AS total_runs, COALESCE(SUM(CASE WHEN status = 'complete' THEN 1 ELSE 0 END), 0) AS completed_runs, COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens, COALESCE(AVG(latency_ms), 0) AS average_latency_ms, SUM(cost_usd) AS total_cost_usd FROM runs WHERE mode = 'live'""").fetchone()
     return MetricsSummary(total_runs=row["total_runs"], completed_runs=row["completed_runs"], total_tokens=row["total_tokens"], average_latency_ms=round(row["average_latency_ms"]), total_cost_usd=row["total_cost_usd"])
+
+
+class UsageToday(BaseModel):
+    """Limits are 0 when there is none."""
+
+    runs: int
+    daily_runs: int
+    tokens: int
+    daily_tokens: int
+    max_output_tokens: int
+    resets_at: datetime
+
+
+@app.get("/api/usage", response_model=UsageToday, tags=["metrics"])
+def usage_today() -> UsageToday:
+    runs, tokens = meter.today()
+    limits = meter.limits
+    return UsageToday(runs=runs, daily_runs=limits.daily_runs, tokens=tokens, daily_tokens=limits.daily_tokens, max_output_tokens=limits.max_output_tokens, resets_at=resets_at())
 
 
 @app.get("/api/analytics/costs", response_model=CostAnalytics, tags=["analytics"])
@@ -782,15 +844,21 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         conversation = get_conversation_record(request.conversation_id)
         if conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
+        history = conversation.messages
     else:
+        conversation, history = None, []
+
+    messages = build_chat_messages(request.system_prompt, history, request.prompt)
+    # Before anything is saved, so a refused run leaves no empty conversation behind.
+    [reservation] = meter.reserve([(spec.id, request.model, messages)], request.max_tokens)
+    if conversation is None:
         conversation = create_conversation_record(request.prompt.strip().split("\n", maxsplit=1)[0][:72] or "Untitled playground")
 
-    messages = build_chat_messages(request.system_prompt, conversation.messages, request.prompt)
     previous_system = next((message.content for message in reversed(conversation.messages) if message.role == "system"), None)
     if previous_system != request.system_prompt:
         persist_message(conversation.id, "system", request.system_prompt)
     persist_message(conversation.id, "user", request.prompt)
-    return StreamingResponse(stream_response(request, conversation, spec, messages), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+    return StreamingResponse(stream_response(reservation, request, conversation, spec, messages), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/prompts", response_model=list[PromptTemplate], tags=["prompts"])
@@ -888,10 +956,12 @@ async def create_comparison(payload: ComparisonCreate) -> Comparison:
         raise HTTPException(status_code=422, detail="Each comparison target must be unique")
     for target in payload.targets:
         require_live_provider(target.provider)
+    messages = build_chat_messages(payload.system_prompt, [], payload.prompt)
+    reservations = meter.reserve([(target.provider, target.model, messages) for target in payload.targets], payload.max_tokens)
     comparison_id, timestamp = str(uuid4()), now_string()
     with db_connection() as connection:
         connection.execute("INSERT INTO comparisons (id, title, prompt, system_prompt, mode, created_at) VALUES (?, ?, ?, ?, 'live', ?)", (comparison_id, payload.title.strip(), payload.prompt, payload.system_prompt, timestamp))
-    results = await asyncio.gather(*(run_comparison_target(comparison_id, payload, target) for target in payload.targets))
+    results = await asyncio.gather(*(run_comparison_target(reservation, comparison_id, payload, target) for reservation, target in zip(reservations, payload.targets, strict=True)))
     with db_connection() as connection:
         for result in results:
             connection.execute("INSERT INTO comparison_results (id, comparison_id, provider, model, response, status, latency_ms, prompt_tokens, completion_tokens, cost_usd, token_source, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (result.id, result.comparison_id, result.provider, result.model, result.response, result.status, result.latency_ms, result.prompt_tokens, result.completion_tokens, result.cost_usd, result.token_source, result.error, result.created_at.isoformat()))
@@ -1202,10 +1272,13 @@ def get_test_suite_record(suite_id: str, include_runs: bool = True) -> TestSuite
     return TestSuite(id=suite_row["id"], title=suite_row["title"], description=suite_row["description"], prompt_template=suite_row["prompt_template"], system_prompt=suite_row["system_prompt"], created_at=suite_row["created_at"], updated_at=suite_row["updated_at"], cases=[row_to_test_case(row) for row in case_rows], runs=runs)
 
 
-async def run_test_case(suite_run_id: str, suite: TestSuite, case: TestSuiteCase, request: TestSuiteRunRequest, spec: ProviderSpec, limiter: asyncio.Semaphore) -> TestCaseRun:
-    prompt = suite.prompt_template.replace("{{input}}", case.input)
+def test_case_prompt(suite: TestSuite, case: TestSuiteCase) -> str:
+    return suite.prompt_template.replace("{{input}}", case.input)
+
+
+async def run_test_case(reservation: int, suite_run_id: str, suite: TestSuite, case: TestSuiteCase, request: TestSuiteRunRequest, spec: ProviderSpec, limiter: asyncio.Semaphore) -> TestCaseRun:
     async with limiter:
-        run = await execute_prompt(spec, request.model, suite.system_prompt, prompt, request.temperature, request.max_tokens)
+        run = await execute_prompt(reservation, spec, request.model, suite.system_prompt, test_case_prompt(suite, case), request.temperature, request.max_tokens)
     outcomes: list[AssertionOutcome] = []
     if run.error is None:
         for assertion in case.assertions:
@@ -1303,9 +1376,13 @@ async def run_test_suite(suite_id: str, payload: TestSuiteRunRequest) -> TestSui
     if suite is None:
         raise HTTPException(status_code=404, detail="Test suite not found")
     spec = require_live_provider(payload.provider)
+    reservations = meter.reserve(
+        [(spec.id, payload.model, build_chat_messages(suite.system_prompt, [], test_case_prompt(suite, case))) for case in suite.cases],
+        payload.max_tokens,
+    )
     limiter = asyncio.Semaphore(MAX_PARALLEL_CASES)
     suite_run_id, timestamp = str(uuid4()), now_string()
-    case_runs = await asyncio.gather(*(run_test_case(suite_run_id, suite, case, payload, spec, limiter) for case in suite.cases))
+    case_runs = await asyncio.gather(*(run_test_case(reservation, suite_run_id, suite, case, payload, spec, limiter) for reservation, case in zip(reservations, suite.cases, strict=True)))
     completed = all(case_run.status == "complete" for case_run in case_runs)
     run = TestSuiteRun(id=suite_run_id, suite_id=suite_id, provider=payload.provider, model=payload.model, status="complete" if completed else "error", total_cases=len(case_runs), passed_cases=sum(case_run.passed for case_run in case_runs), failed_cases=sum(not case_run.passed for case_run in case_runs), created_at=timestamp, case_runs=case_runs)
     with db_connection() as connection:

@@ -4,13 +4,14 @@ import { type FormEvent, useEffect, useMemo, useRef, useState } from "react"
 import { Menu, Plus, SlidersHorizontal, X } from "lucide-react"
 
 import { AppSidebar } from "@/components/app-sidebar"
+import { AuthGate } from "@/components/auth-gate"
 import { FeatureWorkspace, type FeatureView } from "@/components/feature-workspace"
 import { InspectorPanel, type InspectorProps } from "@/components/inspector-panel"
 import { ChatThread, Composer, PlaygroundStart } from "@/components/playground"
 import { Button } from "@/components/ui/button"
 import { ProvidersView, RunHistoryView } from "@/components/workspace-views"
-import { API_URL, errorText as apiError, type Provider, responseError } from "@/lib/api"
-import type { Conversation, Message, MetricsSummary, NavigationItem, PromptVariable, RunMetric } from "@/lib/workspace"
+import { apiFetch, errorText as apiError, type Provider, requestJson, responseError } from "@/lib/api"
+import type { Conversation, Message, MetricsSummary, NavigationItem, PromptVariable, RunMetric, UsageToday } from "@/lib/workspace"
 
 const emptySummary: MetricsSummary = {
   total_runs: 0,
@@ -21,6 +22,10 @@ const emptySummary: MetricsSummary = {
 }
 
 export default function Page() {
+  return <AuthGate>{(onSignOut) => <Workspace onSignOut={onSignOut} />}</AuthGate>
+}
+
+function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   const [providers, setProviders] = useState<Provider[]>([])
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [summary, setSummary] = useState<MetricsSummary>(emptySummary)
@@ -32,7 +37,8 @@ export default function Page() {
   const [prompt, setPrompt] = useState("")
   const [systemPrompt, setSystemPrompt] = useState("You are a helpful assistant. Be direct and concrete.")
   const [temperature, setTemperature] = useState<number | null>(null)
-  const [maxTokens, setMaxTokens] = useState(4096)
+  const [chosenMaxTokens, setMaxTokens] = useState(4096)
+  const [usage, setUsage] = useState<UsageToday | null>(null)
   const [lastRun, setLastRun] = useState<RunMetric | null>(null)
   const [feedback, setFeedback] = useState<Record<string, -1 | 1>>({})
   const [isStreaming, setIsStreaming] = useState(false)
@@ -55,22 +61,25 @@ export default function Page() {
     [providers, selectedProviderId],
   )
 
+  const maxTokens = Math.min(chosenMaxTokens, usage?.max_output_tokens || Infinity)
+
   async function refreshControlPlane() {
     setIsRefreshing(true)
     try {
-      const [providerResult, conversationResult, metricResult] = await Promise.allSettled([
-        fetch(`${API_URL}/api/providers`).then(async (response) => {
+      const [providerResult, conversationResult, metricResult, usageResult] = await Promise.allSettled([
+        apiFetch(`/api/providers`).then(async (response) => {
           if (!response.ok) throw new Error("Unable to load provider status.")
           return response.json() as Promise<Provider[]>
         }),
-        fetch(`${API_URL}/api/conversations`).then(async (response) => {
+        apiFetch(`/api/conversations`).then(async (response) => {
           if (!response.ok) throw new Error("Unable to load saved runs.")
           return response.json() as Promise<Conversation[]>
         }),
-        fetch(`${API_URL}/api/metrics/summary`).then(async (response) => {
+        apiFetch(`/api/metrics/summary`).then(async (response) => {
           if (!response.ok) throw new Error("Unable to load workspace metrics.")
           return response.json() as Promise<MetricsSummary>
         }),
+        requestJson<UsageToday>("/api/usage"),
       ])
       if (providerResult.status === "fulfilled") {
         setProviders(providerResult.value)
@@ -80,8 +89,9 @@ export default function Page() {
       }
       if (conversationResult.status === "fulfilled") setConversations(conversationResult.value)
       if (metricResult.status === "fulfilled") setSummary(metricResult.value)
-      if ([providerResult, conversationResult, metricResult].some((result) => result.status === "rejected")) {
-        setNotice("Some workspace data could not be refreshed. Check that the local API is running.")
+      if (usageResult.status === "fulfilled") setUsage(usageResult.value)
+      if ([providerResult, conversationResult, metricResult, usageResult].some((result) => result.status === "rejected")) {
+        setNotice("Some workspace data could not be refreshed. Check that the API is running.")
       }
     } finally {
       setIsRefreshing(false)
@@ -135,7 +145,7 @@ export default function Page() {
 
   async function loadConversation(id: string) {
     try {
-      const response = await fetch(`${API_URL}/api/conversations/${id}`)
+      const response = await apiFetch(`/api/conversations/${id}`)
       if (!response.ok) throw new Error("Unable to load this run history.")
       const conversation = (await response.json()) as Conversation
       setConversationId(conversation.id)
@@ -156,7 +166,7 @@ export default function Page() {
 
   async function deleteConversation(id: string) {
     try {
-      const res = await fetch(`${API_URL}/api/conversations/${id}`, { method: "DELETE" })
+      const res = await apiFetch(`/api/conversations/${id}`, { method: "DELETE" })
       if (!res.ok) throw new Error("Could not delete run.")
       setConversations((current) => current.filter((item) => item.id !== id))
       if (conversationId === id) {
@@ -181,7 +191,7 @@ export default function Page() {
 
   async function submitRunFeedback(runId: string, rating: -1 | 1) {
     try {
-      const response = await fetch(`${API_URL}/api/runs/${runId}/feedback`, {
+      const response = await apiFetch(`/api/runs/${runId}/feedback`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ rating }),
@@ -280,7 +290,7 @@ export default function Page() {
     abortControllerRef.current = controller
 
     try {
-      const response = await fetch(`${API_URL}/api/chat/stream`, {
+      const response = await apiFetch(`/api/chat/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
@@ -379,9 +389,11 @@ export default function Page() {
     systemPrompt,
     setSystemPrompt,
     lastRun,
+    usage,
   }
 
   const sidebarProps = {
+    onSignOut,
     activeNav,
     apiOnline,
     conversationId,

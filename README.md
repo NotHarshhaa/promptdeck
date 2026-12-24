@@ -101,6 +101,40 @@ GROQ_API_KEY=
 OLLAMA_BASE_URL=http://localhost:11434
 ```
 
+### Deploy it
+
+The web app and the API are hosted separately. The web app runs on Vercel or any Next.js host. The API needs a host that runs Docker and keeps a disk, because history is stored in SQLite.
+
+On the **API host**, build from `apps/api`, mount a persistent disk at `/app/data`, and set:
+
+| Variable | Value |
+|---|---|
+| `PROMPTDECK_PASSWORD` | The sign-in password, at least 12 characters |
+| `CORS_ORIGINS` | The web app's address, such as `https://promptdeck.example.com` |
+| `PROMPTDECK_DB_PATH` | `/app/data/promptdeck.db` |
+| `GEMINI_API_KEY`, `GROQ_API_KEY`, … | At least one provider key |
+
+On the **web host**, set `NEXT_PUBLIC_API_URL` to the API's `https://` address, then redeploy. It is built into the site, so never put a password or provider key in a `NEXT_PUBLIC_` variable.
+
+One shared password protects everything, and everyone who signs in sees the same runs. Sessions last 7 days. Signing out clears the session from that browser; changing the password ends every session. With no password set, the API refuses requests that don't come from `localhost`. Run a single API process, because the limit on wrong passwords is kept in memory.
+
+### Limit usage
+
+The API checks these before it calls a model, for chat, comparisons and test suites alike. They apply even if you don't set them. `0` turns a limit off.
+
+| Variable | Default | Limits |
+|---|---|---|
+| `PROMPTDECK_DAILY_RUNS` | `200` | Model calls a day |
+| `PROMPTDECK_DAILY_TOKENS` | `300000` | Prompt and reply tokens a day |
+| `PROMPTDECK_RUNS_PER_MINUTE` | `30` | Model calls in any 60 seconds |
+| `PROMPTDECK_MAX_OUTPUT_TOKENS` | `8192` | Reply length of one run |
+| `PROMPTDECK_MAX_INPUT_TOKENS` | `16000` | Prompt length of one run, including earlier turns (estimated high) |
+| `PROMPTDECK_ALLOWED_MODELS` | empty | Models people may use, such as `google/gemini-3.8-flash`. Empty allows all |
+
+The limits are shared by everyone, because everyone uses one password. Each comparison target and test case counts as a run. A run reserves the most it could use and is corrected when it finishes; a stopped run keeps its full reservation. Deleting history does not give usage back. Days reset at midnight UTC.
+
+Prices differ widely between models, so set `PROMPTDECK_ALLOWED_MODELS` on a shared copy. Set a spending limit in your provider's console too: it still holds if a key leaks.
+
 ### How runs work
 
 Every run calls a real model through LiteLLM; there is no simulated mode. A provider becomes selectable once its environment value is set on the API server, and API keys are never sent to the browser.
@@ -130,6 +164,8 @@ pytest
 - 🔥 Streaming responses with multi-turn context
 - 💬 Conversation history with search
 - 🔐 Server-side API keys, read from the environment
+- 🔑 Password sign-in for deployed copies
+- 🚦 Daily, per-minute and per-run usage limits, plus an allowed-models list
 - 🌙 Dark/light mode, responsive UI
 - 🔀 Side-by-side model comparison with stored response, latency, token, and cost data
 - 📚 Reusable prompt library with categories, tags, immutable revisions, and rollback
