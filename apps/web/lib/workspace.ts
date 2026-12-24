@@ -42,4 +42,13 @@ export type MetricsSummary = {
   total_cost_usd: number | null
 }
 
+export type UsageToday = {
+  runs: number
+  daily_runs: number
+  tokens: number
+  daily_tokens: number
+  max_output_tokens: number
+  resets_at: string
+}
+
 export type PromptVariable = { id: string; name: string; value: string }

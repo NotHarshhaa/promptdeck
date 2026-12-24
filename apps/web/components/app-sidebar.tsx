@@ -7,6 +7,7 @@ import {
   GitCompare,
   History,
   ListChecks,
+  LogOut,
   type LucideIcon,
   MessageSquareText,
   PlugZap,
@@ -59,6 +60,7 @@ export function AppSidebar({
   onOpenConversation,
   onStartNewRun,
   onDeleteConversation,
+  onSignOut,
   logoId,
 }: {
   activeNav: NavigationItem
@@ -69,6 +71,7 @@ export function AppSidebar({
   onOpenConversation: (id: string) => void
   onStartNewRun: () => void
   onDeleteConversation: (id: string) => void
+  onSignOut?: () => void
   logoId: string
 }) {
   return (
@@ -145,7 +148,19 @@ export function AppSidebar({
           <span className={`size-2 rounded-full ${apiOnline ? "bg-emerald-400" : apiOnline === false ? "bg-amber-400" : "bg-white/40"}`} />
           {apiOnline ? "API connected" : apiOnline === false ? "API offline" : "Connecting…"}
         </p>
-        <ThemeToggle />
+        <div className="flex items-center">
+          <ThemeToggle />
+          {onSignOut && (
+            <button
+              onClick={onSignOut}
+              aria-label="Sign out"
+              title="Sign out"
+              className={`grid size-8 place-items-center rounded-lg transition-colors hover:bg-sidebar-hover hover:text-white ${focusRing}`}
+            >
+              <LogOut className="size-4" />
+            </button>
+          )}
+        </div>
       </div>
     </div>
   )
