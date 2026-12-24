@@ -7,6 +7,8 @@ import { useTheme } from "next-themes"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip"
 
+const buttonClass = "text-sidebar-foreground hover:bg-sidebar-hover hover:text-white dark:hover:bg-sidebar-hover"
+
 function subscribe() {
   return () => {}
 }
@@ -21,8 +23,8 @@ export function ThemeToggle() {
 
   if (!mounted) {
     return (
-      <Button variant="outline" size="icon-sm" aria-label="Toggle theme" isDisabled>
-        <Sun className="size-3.5" />
+      <Button variant="ghost" size="icon-sm" className={buttonClass} aria-label="Toggle theme" isDisabled>
+        <Sun className="size-4" />
       </Button>
     )
   }
@@ -36,15 +38,16 @@ export function ThemeToggle() {
   return (
     <TooltipTrigger>
       <Button
-        variant="outline"
+        variant="ghost"
         size="icon-sm"
+        className={buttonClass}
         onPress={toggleTheme}
         aria-label={`Current theme: ${theme}. Click to switch to ${isDark ? "light" : "dark"} mode (Hotkey: D)`}
       >
         {isDark ? (
-          <Sun className="size-3.5 text-amber-400 transition-transform duration-200 hover:rotate-45" />
+          <Sun className="size-4" />
         ) : (
-          <Moon className="size-3.5 text-slate-700 transition-transform duration-200 hover:-rotate-12 dark:text-slate-300" />
+          <Moon className="size-4" />
         )}
       </Button>
       <Tooltip>

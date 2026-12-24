@@ -53,7 +53,7 @@ PromptDeck consolidates these into one platform instead of one more tab.
 
 ### Prerequisites
 - Python 3.11+
-- Node.js 18+
+- Node.js 20.9+
 - Docker & Docker Compose (recommended)
 - At least one provider API key (OpenAI, Gemini, Claude, etc.) or a local Ollama install
 
@@ -91,33 +91,45 @@ cp .env.example .env
 ```
 
 ```env
-# Required only for the matching provider's Live mode
+# Set at least one; restart the API after changing it
 OPENAI_API_KEY=
 ANTHROPIC_API_KEY=
 GEMINI_API_KEY=
 GROQ_API_KEY=
 
-# Required for Live Ollama mode; run Ollama separately
+# Local models; run Ollama separately
 OLLAMA_BASE_URL=http://localhost:11434
 ```
 
-### Execution modes
+### How runs work
 
-- **Demo** — works without credentials and produces a clearly labelled deterministic local response. Use it to explore the playground safely.
-- **Live** — becomes available only when the selected provider has its server-side environment value configured. PromptDeck streams the actual response through LiteLLM; API keys are never sent to the browser.
+Every run calls a real model through LiteLLM; there is no simulated mode. A provider becomes selectable once its environment value is set on the API server, and API keys are never sent to the browser.
 
-PromptDeck persists conversations, messages, run latency, token counts, and available provider-reported costs in local SQLite (`data/promptdeck.db` by default). The right-hand telemetry panel displays observed values from the latest run, rather than estimates.
+- **Models** are listed live from each provider for your credential. You can also enter an exact model ID.
+- **Follow-up prompts** include the earlier answered turns of the conversation.
+- **Temperature** is left at the model's default unless you set it, because many current models reject a custom value.
+- **Stopping a run** saves the partial response.
+
+PromptDeck persists conversations, messages, run latency, token counts, and estimated costs in local SQLite (`data/promptdeck.db` by default). The right-hand telemetry panel shows whether token counts came from the provider or were estimated. Costs come from known model prices and stay blank when the price is unknown.
+
+### Run the backend tests
+
+```bash
+cd apps/api
+pip install -r requirements-dev.txt
+pytest
+```
 
 ---
 
 ## ✨ Features
 
 **Shipped (v0.1–v0.3):**
-- 🤖 Multi-provider chat (OpenAI, Gemini, Claude, Groq, Ollama, and any OpenAI-compatible API via LiteLLM)
-- ⚡ Prompt playground — editor, markdown, syntax highlighting, variables, temperature/token controls
-- 🔥 Streaming responses
-- 💬 Conversation history — search, filter, tags, favorites
-- 🔐 API key management
+- 🤖 Multi-provider chat (OpenAI, Gemini, Claude, Groq, and Ollama via LiteLLM) with live model lists
+- ⚡ Prompt playground — markdown replies, syntax highlighting, variables, temperature/token controls
+- 🔥 Streaming responses with multi-turn context
+- 💬 Conversation history with search
+- 🔐 Server-side API keys, read from the environment
 - 🌙 Dark/light mode, responsive UI
 - 🔀 Side-by-side model comparison with stored response, latency, token, and cost data
 - 📚 Reusable prompt library with categories, tags, immutable revisions, and rollback
@@ -125,7 +137,7 @@ PromptDeck persists conversations, messages, run latency, token counts, and avai
 - 📝 Assertion-based response evaluations (contains, absence, exact match, JSON validity, and length)
 - 🧪 Reusable batch test suites with per-case assertions, persisted outcomes, and pass-rate gates
 - 👍 Human feedback controls for completed prompt runs
-- 🛡️ Local-only safety preflight that redacts likely secrets and PII before provider use
+- 🛡️ On-demand local scan that finds and redacts likely secrets and PII in a draft prompt
 - 📤 Conversation exports in Markdown, JSON, CSV, and HTML
 
 **Planned (v0.4+):**
@@ -146,24 +158,17 @@ See the full breakdown in [Roadmap](#️-roadmap).
                         |   Next.js + React    |
                         +----------+-----------+
                                    │
-                      REST / WebSocket API
+                      REST + Server-Sent Events
                                    │
                     +--------------+--------------+
                     |         FastAPI API         |
-                    +--------------+--------------+
-                                   │
-             +---------------------+----------------------+
-             │                                            │
-      Authentication                              AI Gateway
-             │                                            │
-      PostgreSQL / Redis                    LiteLLM / LangChain
-             │                                            │
-             +---------------------+----------------------+
-                                   │
-         +-----------+-----------+-----------+-----------+
+                    +-------+-------------+-------+
+                            │             │
+                         SQLite        LiteLLM
+                                          │
+         +-----------+-----------+--------+--+-----------+
          │           │           │           │           │
-      OpenAI      Gemini      Claude      Ollama    + more via
-                                                       LiteLLM
+      OpenAI      Gemini      Claude       Groq       Ollama
 ```
 
 ---
@@ -172,11 +177,11 @@ See the full breakdown in [Roadmap](#️-roadmap).
 
 | Layer | Tools |
 |---|---|
-| Frontend | Next.js, React, TypeScript, Tailwind CSS, shadcn/ui, Monaco Editor, TanStack Query, Zustand |
-| Backend | FastAPI, Python 3.11+, SQLAlchemy, Pydantic v2, PostgreSQL, Redis |
-| AI | LiteLLM, LangChain, LangGraph, Instructor, OpenAI SDK |
+| Frontend | Next.js, React, TypeScript, Tailwind CSS, shadcn/ui, React Aria |
+| Backend | FastAPI, Python 3.11+, Pydantic v2, SQLite |
+| AI | LiteLLM |
 | Observability *(planned)* | OpenTelemetry, Langfuse, Prometheus, Grafana, Loki |
-| Deployment | Docker, Docker Compose, Kubernetes, GitHub Actions |
+| Deployment | Docker, Docker Compose |
 
 ---
 
@@ -185,22 +190,10 @@ See the full breakdown in [Roadmap](#️-roadmap).
 ```
 promptdeck/
 ├── apps/
-│   ├── api/          # FastAPI backend
-│   ├── web/           # Next.js frontend
-│   └── docs/
-├── packages/
-│   ├── sdk/
-│   ├── ui/
-│   ├── providers/     # Provider adapters
-│   ├── prompts/
-│   ├── evaluation/
-│   └── shared/
+│   ├── api/           # FastAPI backend and tests
+│   └── web/           # Next.js frontend
 ├── assets/            # Brand assets (logo SVG + PNG)
-├── docker/
-├── kubernetes/
-├── scripts/
-├── examples/
-└── .github/
+└── docker-compose.yml
 ```
 
 ---

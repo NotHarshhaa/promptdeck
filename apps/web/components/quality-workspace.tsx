@@ -1,20 +1,19 @@
 "use client"
 
 import { type FormEvent, useEffect, useMemo, useState } from "react"
-import { Check, CheckCircle2, Copy, ListChecks, Play, Plus, Save, ShieldCheck, Trash2, XCircle } from "lucide-react"
+import { Check, CheckCircle2, Copy, Play, Plus, Save, ShieldCheck, Trash2, XCircle } from "lucide-react"
 
+import { ModelPicker, ProviderSelect } from "@/components/model-picker"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip"
+import { errorText, type Provider, requestJson } from "@/lib/api"
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
 
 export type QualityView = "Test suites" | "Safety checks"
-type Provider = { id: string; name: string; model: string; configured: boolean }
-type RunMode = "demo" | "live"
 type Outcome = { assertion_type: string; expected: string | null; passed: boolean; detail: string }
 type CaseRun = {
   id: string
@@ -33,7 +32,6 @@ type SuiteRun = {
   id: string
   provider: string
   model: string
-  mode: RunMode
   status: "complete" | "error"
   total_cases: number
   passed_cases: number
@@ -67,20 +65,8 @@ type SafetyScan = {
 }
 type DraftCase = { id: string; name: string; input: string; expected: string }
 
-function errorText(error: unknown) {
-  return error instanceof Error ? error.message : "The API could not complete this request."
-}
 function formatTokens(value: number) {
   return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(value)
-}
-
-async function requestJson<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_URL}${path}`, options)
-  if (!response.ok) {
-    const payload = (await response.json().catch(() => null)) as { detail?: string } | null
-    throw new Error(payload?.detail ?? "Request failed.")
-  }
-  return response.json() as Promise<T>
 }
 
 export function QualityWorkspace({
@@ -103,20 +89,21 @@ export function QualityWorkspace({
   const [selectedSuite, setSelectedSuite] = useState<Suite | null>(null)
   const [title, setTitle] = useState("")
   const [description, setDescription] = useState("")
-  const [template, setTemplate] = useState("Review this request and provide a safe, practical answer:\n\n{{input}}")
+  const [template, setTemplate] = useState("Answer the question accurately:\n\n{{input}}")
   const [systemPrompt, setSystemPrompt] = useState("You are a careful production assistant. Be direct and concrete.")
   const [draftCases, setDraftCases] = useState<DraftCase[]>([
-    { id: "case-1", name: "Baseline", input: "How should I roll out a Python API safely?", expected: "baseline" },
+    { id: "case-1", name: "Baseline", input: "What is the capital of France? Answer in one word.", expected: "Paris" },
   ])
-  const [runProvider, setRunProvider] = useState("openai")
-  const [runMode, setRunMode] = useState<RunMode>("demo")
+  const [runProvider, setRunProvider] = useState<string | null>(null)
+  const [runModel, setRunModel] = useState("")
 
   // Safety checks
   const [scanContent, setScanContent] = useState("")
   const [scan, setScan] = useState<SafetyScan | null>(null)
 
   const provider = useMemo(
-    () => providers.find((item) => item.id === runProvider) ?? providers[0],
+    () =>
+      providers.find((item) => item.id === runProvider && item.configured) ?? providers.find((item) => item.configured),
     [providers, runProvider]
   )
 
@@ -147,14 +134,14 @@ export function QualityWorkspace({
     setSelectedSuite(null)
     setTitle("")
     setDescription("")
-    setTemplate("Review this request and provide a safe, practical answer:\n\n{{input}}")
+    setTemplate("Answer the question accurately:\n\n{{input}}")
     setSystemPrompt("You are a careful production assistant. Be direct and concrete.")
     setDraftCases([
       {
         id: `case-${Date.now()}`,
         name: "Baseline",
-        input: "How should I roll out a Python API safely?",
-        expected: "baseline",
+        input: "What is the capital of France? Answer in one word.",
+        expected: "Paris",
       },
     ])
     setNotice(null)
@@ -182,7 +169,7 @@ export function QualityWorkspace({
       })
       setSuites((current) => [suite, ...current])
       setSelectedSuite(suite)
-      setNotice("Test suite saved. Run it in Demo mode or against a configured live provider.")
+      setNotice("Test suite saved. Choose a model and run it.")
     } catch (error) {
       setNotice(errorText(error))
     } finally {
@@ -205,14 +192,14 @@ export function QualityWorkspace({
   }
 
   async function runSuite() {
-    if (!selectedSuite || !provider) return
+    if (!selectedSuite || !provider || !runModel) return
     setIsLoading(true)
     setNotice(null)
     try {
       const run = await requestJson<SuiteRun>(`/api/test-suites/${selectedSuite.id}/runs`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: provider.id, model: provider.model, mode: runMode }),
+        body: JSON.stringify({ provider: provider.id, model: runModel }),
       })
       const updated = { ...selectedSuite, runs: [run, ...selectedSuite.runs] }
       setSelectedSuite(updated)
@@ -245,27 +232,25 @@ export function QualityWorkspace({
 
   if (view === "Safety checks") {
     return (
-      <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
-        <div className="mx-auto max-w-4xl">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 lg:py-9">
+        <div className="mx-auto max-w-6xl pb-10">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="size-4" />
-            <h1 className="text-lg font-semibold tracking-tight">Safety checks</h1>
+            <h1 className="text-[1.75rem] leading-tight font-semibold">Safety checks</h1>
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Scan draft prompt content locally for likely credentials and personal data before routing it to a
-            provider. Content is never stored by the scan API.
+          <p className="mt-1 text-sm text-muted-foreground">
+            Check a prompt for keys, passwords and personal details before you send it. Nothing you scan is stored or sent to a provider.
           </p>
-          {notice && <div className="mt-4 border bg-muted px-3 py-2 text-xs">{notice}</div>}
-          <div className="mt-6 grid gap-6 lg:grid-cols-2">
+          {notice && <div className="mt-5 rounded-lg bg-accent px-4 py-3 text-sm text-accent-foreground">{notice}</div>}
+          <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-2">
             <Card className="border">
               <CardHeader className="border-b">
-                <CardTitle>Prompt preflight</CardTitle>
+                <CardTitle>Prompt to check</CardTitle>
                 <CardDescription>
                   Patterns cover common API keys, private key headers, credential assignments, email addresses, and
                   phone numbers.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="space-y-3 pt-4">
+              <CardContent className="space-y-3">
                 <Textarea
                   value={scanContent}
                   onChange={(event) => {
@@ -273,7 +258,7 @@ export function QualityWorkspace({
                     setScan(null)
                   }}
                   placeholder="Paste draft prompt text to scan locally…"
-                  className="h-72 resize-y font-mono text-xs"
+                  className="h-72 resize-y font-mono text-sm"
                 />
                 <Button onPress={() => void runSafetyScan()} isDisabled={isLoading || !scanContent.trim()}>
                   <ShieldCheck /> {isLoading ? "Scanning…" : "Scan content"}
@@ -283,7 +268,7 @@ export function QualityWorkspace({
             <div className="space-y-4">
               {scan ? (
                 <>
-                  <Card className={`border ${scan.safe ? "border-emerald-600/40" : "border-destructive/50"}`}>
+                  <Card className={`border ${scan.safe ? "border-success/40" : "border-destructive/50"}`}>
                     <CardHeader className="border-b">
                       <div className="flex items-center justify-between gap-3">
                         <CardTitle>
@@ -309,16 +294,13 @@ export function QualityWorkspace({
                           : "Review the redacted preview before sending this content externally."}
                       </CardDescription>
                     </CardHeader>
-                    <CardContent className="space-y-2 pt-4">
+                    <CardContent className="space-y-2">
                       {scan.findings.map((finding, index) => (
                         <div
                           key={`${finding.kind}-${index}`}
-                          className={`flex items-center justify-between border-l-2 pl-2 text-xs ${
+                          className={`flex items-center justify-between rounded-md bg-muted px-3 py-2 text-sm ${
                             finding.severity === "critical"
-                              ? "border-destructive"
-                              : finding.severity === "high"
-                                ? "border-amber-500"
-                                : "border-yellow-500"
+                              ? "font-medium" : ""
                           }`}
                         >
                           <span>
@@ -326,7 +308,7 @@ export function QualityWorkspace({
                           </span>
                           <Badge
                             variant={finding.severity === "critical" ? "destructive" : "outline"}
-                            className="text-[10px]"
+                            className="text-[13px]"
                           >
                             {finding.severity}
                           </Badge>
@@ -350,7 +332,7 @@ export function QualityWorkspace({
                               size="icon-xs"
                               aria-label="Copy redacted preview"
                             >
-                              {copiedRedacted ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+                              {copiedRedacted ? <Check className="size-3 text-success" /> : <Copy className="size-3" />}
                             </Button>
                             <Tooltip>{copiedRedacted ? "Copied" : "Copy redacted content"}</Tooltip>
                           </TooltipTrigger>
@@ -360,8 +342,8 @@ export function QualityWorkspace({
                         </div>
                       </div>
                     </CardHeader>
-                    <CardContent className="pt-4">
-                      <pre className="max-h-80 overflow-auto whitespace-pre-wrap font-mono text-xs leading-5">
+                    <CardContent className="">
+                      <pre className="max-h-80 overflow-auto whitespace-pre-wrap font-mono text-sm leading-6">
                         {scan.redacted_content}
                       </pre>
                     </CardContent>
@@ -369,9 +351,8 @@ export function QualityWorkspace({
                 </>
               ) : (
                 <Card className="border">
-                  <CardContent className="py-16 text-center text-xs text-muted-foreground">
-                    Scan a draft to receive a redacted preview. This safety check is local-only and is not a
-                    replacement for data-classification policy.
+                  <CardContent className="py-16 text-center text-sm text-muted-foreground">
+                    Results and a redacted copy will appear here. Pattern checks can miss things, so review sensitive prompts yourself.
                   </CardContent>
                 </Card>
               )}
@@ -383,38 +364,36 @@ export function QualityWorkspace({
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
-      <div className="mx-auto max-w-6xl">
+    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 lg:py-9">
+      <div className="mx-auto max-w-6xl pb-10">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <ListChecks className="size-4" />
-              <h1 className="text-lg font-semibold tracking-tight">Test suites</h1>
+              <h1 className="text-[1.75rem] leading-tight font-semibold">Test suites</h1>
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Create regression cases once, batch-run them against a model, and use pass rate as a release-quality
-              gate.
+            <p className="mt-1 text-sm text-muted-foreground">
+              Write test cases once, then run them against any model to see what passes.
             </p>
           </div>
           <Button onPress={newSuite} variant="outline" size="sm">
             <Plus /> New suite
           </Button>
         </div>
-        {notice && <div className="mt-4 border bg-muted px-3 py-2 text-xs">{notice}</div>}
-        <div className="mt-6 grid gap-6 xl:grid-cols-[260px_minmax(0,1fr)]">
+        {notice && <div className="mt-5 rounded-lg bg-accent px-4 py-3 text-sm text-accent-foreground">{notice}</div>}
+        <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 xl:grid-cols-[260px_minmax(0,1fr)]">
           <aside>
             <div className="space-y-2">
               {suites.length ? (
                 suites.map((suite) => (
                   <div
                     key={suite.id}
-                    className={`group flex items-center justify-between border p-2.5 transition-colors ${
-                      selectedSuite?.id === suite.id ? "border-foreground bg-muted" : "hover:bg-muted/50"
+                    className={`group flex items-center justify-between gap-1 rounded-lg border bg-card p-3 transition-colors ${
+                      selectedSuite?.id === suite.id ? "border-primary bg-accent" : "hover:border-input hover:bg-muted"
                     }`}
                   >
                     <button onClick={() => void selectSuite(suite.id)} className="min-w-0 flex-1 text-left">
-                      <p className="truncate text-xs font-medium">{suite.title}</p>
-                      <p className="mt-1 text-[10px] text-muted-foreground">
+                      <p className="truncate text-sm font-medium">{suite.title}</p>
+                      <p className="mt-1 text-[13px] text-muted-foreground">
                         {suite.cases.length} cases ·{" "}
                         {suite.runs[0]
                           ? `${suite.runs[0].passed_cases}/${suite.runs[0].total_cases} passed`
@@ -424,7 +403,7 @@ export function QualityWorkspace({
                     <Button
                       variant="ghost"
                       size="icon-xs"
-                      className="opacity-0 group-hover:opacity-100 hover:text-destructive"
+                      className="group-hover:opacity-100 focus-visible:opacity-100 lg:opacity-0 hover:text-destructive"
                       onPress={(e) => void deleteSuite(suite.id, e as unknown as React.MouseEvent)}
                       aria-label={`Delete suite ${suite.title}`}
                     >
@@ -433,8 +412,8 @@ export function QualityWorkspace({
                   </div>
                 ))
               ) : (
-                <p className="border border-dashed p-3 text-xs text-muted-foreground">
-                  Create a suite to establish a repeatable quality gate.
+                <p className="border rounded-lg border-dashed p-4 text-sm text-muted-foreground">
+                  No suites yet. Fill in the form to create one.
                 </p>
               )}
             </div>
@@ -463,56 +442,46 @@ export function QualityWorkspace({
                       </div>
                     </div>
                   </CardHeader>
-                  <CardContent className="space-y-3 pt-4">
+                  <CardContent className="space-y-3">
                     <div className="grid gap-3 sm:grid-cols-3">
-                      <label className="text-xs font-medium">
-                        Provider
-                        <select
-                          value={runProvider}
-                          onChange={(event) => setRunProvider(event.target.value)}
-                          className="mt-2 h-9 w-full border bg-background px-2 text-xs outline-none"
-                        >
-                          {providers.map((item) => (
-                            <option key={item.id} value={item.id}>
-                              {item.name}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <label className="text-xs font-medium">
-                        Mode
-                        <select
-                          value={runMode}
-                          onChange={(event) => setRunMode(event.target.value as RunMode)}
-                          className="mt-2 h-9 w-full border bg-background px-2 text-xs outline-none"
-                        >
-                          <option value="demo">Demo</option>
-                          <option value="live">Live</option>
-                        </select>
-                      </label>
+                      <div className="text-sm font-medium">
+                        <p className="mb-2">Provider</p>
+                        <ProviderSelect
+                          providers={providers}
+                          value={provider?.id ?? ""}
+                          onChange={(id) => {
+                            setRunProvider(id)
+                            setRunModel("")
+                          }}
+                        />
+                      </div>
+                      <div className="min-w-0 text-sm font-medium">
+                        <p className="mb-2">Model</p>
+                        <ModelPicker key={provider?.id} provider={provider} value={runModel} onChange={setRunModel} />
+                      </div>
                       <div className="flex items-end">
                         <Button
                           onPress={() => void runSuite()}
-                          isDisabled={isLoading || !provider}
+                          isDisabled={isLoading || !provider || !runModel}
                           className="w-full"
                         >
                           <Play /> {isLoading ? "Running…" : "Run suite"}
                         </Button>
                       </div>
                     </div>
-                    <p className="text-[11px] text-muted-foreground">
+                    <p className="text-[13px] text-muted-foreground">
                       Prompt template: <code>{"{{input}}"}</code> is replaced separately for every case.
                     </p>
                   </CardContent>
                 </Card>
 
-                <div className="grid gap-3 lg:grid-cols-2">
+                <div className="grid grid-cols-[minmax(0,1fr)] gap-3 lg:grid-cols-2">
                   {selectedSuite.cases.map((testCase) => (
                     <Card key={testCase.id} size="sm" className="border">
                       <CardContent>
-                        <p className="text-xs font-medium">{testCase.name}</p>
-                        <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">{testCase.input}</p>
-                        <p className="mt-2 text-[10px] text-muted-foreground">
+                        <p className="text-sm font-medium">{testCase.name}</p>
+                        <p className="mt-1 line-clamp-2 text-[13px] text-muted-foreground">{testCase.input}</p>
+                        <p className="mt-2 text-[13px] text-muted-foreground">
                           Expects {testCase.assertions.map((assertion) => `${assertion.type}: ${assertion.value}`).join(", ")}
                         </p>
                       </CardContent>
@@ -524,38 +493,38 @@ export function QualityWorkspace({
                   <Card className="border">
                     <CardHeader className="border-b">
                       <div className="flex flex-wrap items-center justify-between gap-3">
-                        <CardTitle>Latest batch result</CardTitle>
+                        <CardTitle>Latest result</CardTitle>
                         <Badge variant={selectedSuite.runs[0].failed_cases ? "destructive" : "secondary"}>
                           {selectedSuite.runs[0].passed_cases}/{selectedSuite.runs[0].total_cases} passed
                         </Badge>
                       </div>
                       <CardDescription>
-                        {selectedSuite.runs[0].provider} / {selectedSuite.runs[0].model} · {selectedSuite.runs[0].mode}
+                        {selectedSuite.runs[0].provider} / {selectedSuite.runs[0].model}
                       </CardDescription>
                     </CardHeader>
-                    <CardContent className="grid gap-3 pt-4 lg:grid-cols-2">
+                    <CardContent className="grid grid-cols-[minmax(0,1fr)] gap-3 lg:grid-cols-2">
                       {selectedSuite.runs[0].case_runs.map((caseRun) => (
-                        <article key={caseRun.id} className="border p-3">
+                        <article key={caseRun.id} className="rounded-lg border p-4">
                           <div className="flex items-center justify-between gap-2">
-                            <p className="text-xs font-medium">{caseRun.case_name}</p>
+                            <p className="text-sm font-medium">{caseRun.case_name}</p>
                             {caseRun.passed ? (
-                              <CheckCircle2 className="size-4 text-emerald-600" />
+                              <CheckCircle2 className="size-4 text-success" />
                             ) : (
                               <XCircle className="size-4 text-destructive" />
                             )}
                           </div>
-                          <p className="mt-2 line-clamp-4 whitespace-pre-wrap text-[11px] leading-5 text-muted-foreground">
+                          <p className="mt-2 line-clamp-4 whitespace-pre-wrap text-[13px] leading-6 text-muted-foreground">
                             {caseRun.error ?? caseRun.response}
                           </p>
-                          <div className="mt-2 flex gap-2 text-[10px] text-muted-foreground">
+                          <div className="mt-2 flex gap-2 text-[13px] text-muted-foreground">
                             <span>{(caseRun.latency_ms / 1000).toFixed(1)}s</span>
                             <span>{formatTokens(caseRun.prompt_tokens + caseRun.completion_tokens)} tokens</span>
                           </div>
                           {caseRun.outcomes.map((outcome, index) => (
                             <p
                               key={index}
-                              className={`mt-2 text-[10px] ${
-                                outcome.passed ? "text-emerald-700 dark:text-emerald-400" : "text-destructive"
+                              className={`mt-2 text-[13px] ${
+                                outcome.passed ? "text-success" : "text-destructive"
                               }`}
                             >
                               {outcome.detail}
@@ -573,17 +542,16 @@ export function QualityWorkspace({
                   <CardHeader className="border-b">
                     <CardTitle>New test suite</CardTitle>
                     <CardDescription>
-                      Use the same prompt template for several representative inputs. Each case is a deterministic
-                      contains assertion; the API also supports absence, exact match, JSON, and length assertions.
+                      One prompt template, tried with several inputs. Each case passes when the reply contains the text you expect.
                     </CardDescription>
                   </CardHeader>
-                  <CardContent className="space-y-4 pt-4">
+                  <CardContent className="space-y-4">
                     <div className="grid gap-3 sm:grid-cols-2">
-                      <label className="text-xs font-medium">
+                      <label className="text-sm font-medium">
                         Suite name
                         <Input value={title} onChange={(event) => setTitle(event.target.value)} className="mt-2" required />
                       </label>
-                      <label className="text-xs font-medium">
+                      <label className="text-sm font-medium">
                         Description
                         <Input
                           value={description}
@@ -592,26 +560,26 @@ export function QualityWorkspace({
                         />
                       </label>
                     </div>
-                    <label className="block text-xs font-medium">
+                    <label className="block text-sm font-medium">
                       Prompt template
                       <Textarea
                         value={template}
                         onChange={(event) => setTemplate(event.target.value)}
-                        className="mt-2 h-24 resize-y font-mono text-xs"
+                        className="mt-2 h-24 resize-y font-mono text-sm"
                         required
                       />
                     </label>
-                    <label className="block text-xs font-medium">
+                    <label className="block text-sm font-medium">
                       System instruction
                       <Textarea
                         value={systemPrompt}
                         onChange={(event) => setSystemPrompt(event.target.value)}
-                        className="mt-2 h-20 resize-y font-mono text-xs"
+                        className="mt-2 h-20 resize-y font-mono text-sm"
                       />
                     </label>
                     <div>
                       <div className="flex items-center justify-between">
-                        <p className="text-xs font-medium">Test cases</p>
+                        <p className="text-sm font-medium">Test cases</p>
                         <Button
                           type="button"
                           onPress={() =>
@@ -628,9 +596,9 @@ export function QualityWorkspace({
                       </div>
                       <div className="mt-3 space-y-3">
                         {draftCases.map((testCase, index) => (
-                          <div key={testCase.id} className="border p-3">
+                          <div key={testCase.id} className="rounded-lg border p-4">
                             <div className="flex justify-between gap-2">
-                              <label className="flex-1 text-xs font-medium">
+                              <label className="flex-1 text-sm font-medium">
                                 Case name
                                 <Input
                                   value={testCase.name}
@@ -659,7 +627,7 @@ export function QualityWorkspace({
                                 </Button>
                               )}
                             </div>
-                            <label className="mt-2 block text-xs font-medium">
+                            <label className="mt-2 block text-sm font-medium">
                               Input
                               <Textarea
                                 value={testCase.input}
@@ -674,7 +642,7 @@ export function QualityWorkspace({
                                 required
                               />
                             </label>
-                            <label className="mt-2 block text-xs font-medium">
+                            <label className="mt-2 block text-sm font-medium">
                               Response must contain
                               <Input
                                 value={testCase.expected}

@@ -2,8 +2,6 @@
 
 import { type FormEvent, useEffect, useMemo, useState } from "react"
 import {
-  BarChart3,
-  BookOpen,
   Check,
   CheckCircle2,
   Copy,
@@ -20,6 +18,8 @@ import {
   XCircle,
 } from "lucide-react"
 
+import { MarkdownMessage } from "@/components/markdown-message"
+import { ModelPicker, ProviderSelect } from "@/components/model-picker"
 import { QualityWorkspace, type QualityView } from "@/components/quality-workspace"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -27,14 +27,12 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip"
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
+import { API_URL, errorText, type Provider, requestJson } from "@/lib/api"
 
 export type FeatureView = "Compare models" | "Prompt library" | "Cost analytics" | "Evaluations" | "Exports" | QualityView
 
-type Provider = { id: string; name: string; model: string; configured: boolean }
 type Conversation = { id: string; title: string; updated_at: string }
-type RunMode = "demo" | "live"
+type ComparisonTarget = { key: number; provider: string; model: string }
 
 type ComparisonResult = {
   id: string
@@ -54,7 +52,6 @@ type Comparison = {
   title: string
   prompt: string
   system_prompt: string
-  mode: RunMode
   created_at: string
   results: ComparisonResult[]
 }
@@ -122,6 +119,14 @@ type PromptDraft = {
   system_prompt: string
 }
 
+const assertionLabels: Record<string, string> = {
+  contains: "Contains text",
+  not_contains: "Does not contain",
+  equals: "Equals",
+  json_valid: "Valid JSON",
+  max_length: "Maximum length",
+}
+
 const blankDraft: PromptDraft = {
   title: "",
   description: "",
@@ -137,19 +142,6 @@ function formatCost(value: number | null) {
 
 function formatTokens(value: number) {
   return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(value)
-}
-
-function errorText(error: unknown) {
-  return error instanceof Error ? error.message : "The API could not complete this request."
-}
-
-async function requestJson<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_URL}${path}`, options)
-  if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { detail?: string } | null
-    throw new Error(body?.detail ?? "Request failed.")
-  }
-  return response.json() as Promise<T>
 }
 
 function FeatureWorkspaceContent({
@@ -173,8 +165,14 @@ function FeatureWorkspaceContent({
   const [comparisons, setComparisons] = useState<Comparison[]>([])
   const [comparisonPrompt, setComparisonPrompt] = useState("Explain a safe canary deployment strategy for a production API.")
   const [comparisonSystem, setComparisonSystem] = useState("You are a senior platform engineer. Be concise and concrete.")
-  const [comparisonMode, setComparisonMode] = useState<RunMode>("demo")
-  const [selectedTargets, setSelectedTargets] = useState<string[]>(["openai", "anthropic"])
+  const configuredProviders = useMemo(() => providers.filter((provider) => provider.configured), [providers])
+  // null until edited, so the starting rows follow whichever providers are configured.
+  const [editedTargets, setEditedTargets] = useState<ComparisonTarget[] | null>(null)
+  const targets = useMemo<ComparisonTarget[]>(() => {
+    if (editedTargets) return editedTargets
+    if (!configuredProviders.length) return []
+    return [0, 1].map((key) => ({ key, provider: (configuredProviders[key] ?? configuredProviders[0]).id, model: "" }))
+  }, [editedTargets, configuredProviders])
 
   // Prompt library
   const [prompts, setPrompts] = useState<PromptTemplate[]>([])
@@ -196,11 +194,6 @@ function FeatureWorkspaceContent({
   // Exports
   const [exportConversationId, setExportConversationId] = useState("")
   const [exportFormat, setExportFormat] = useState("markdown")
-
-  const selectedProviderTargets = useMemo(
-    () => providers.filter((provider) => selectedTargets.includes(provider.id)),
-    [providers, selectedTargets]
-  )
 
   async function loadComparisons() {
     const data = await requestJson<Comparison[]>("/api/comparisons")
@@ -235,16 +228,27 @@ function FeatureWorkspaceContent({
     void load()
   }, [view])
 
-  function toggleTarget(id: string) {
-    setSelectedTargets((current) =>
-      current.includes(id) ? current.filter((item) => item !== id) : current.length < 5 ? [...current, id] : current
-    )
+  function updateTarget(key: number, change: Partial<ComparisonTarget>) {
+    // Several pickers can report their default model at once, so build on the latest state.
+    setEditedTargets((current) => (current ?? targets).map((target) => (target.key === key ? { ...target, ...change } : target)))
+  }
+
+  function addTarget() {
+    if (!configuredProviders.length) return
+    setEditedTargets((current) => {
+      const rows = current ?? targets
+      return [...rows, { key: Math.max(-1, ...rows.map((row) => row.key)) + 1, provider: configuredProviders[0].id, model: "" }]
+    })
   }
 
   async function submitComparison(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (selectedProviderTargets.length < 2) {
-      setNotice("Choose at least two provider targets.")
+    if (targets.length < 2 || targets.some((target) => !target.model)) {
+      setNotice("Choose a model for at least two targets.")
+      return
+    }
+    if (new Set(targets.map((target) => `${target.provider}/${target.model}`)).size !== targets.length) {
+      setNotice("Each target needs a different model.")
       return
     }
     setIsLoading(true)
@@ -257,8 +261,7 @@ function FeatureWorkspaceContent({
           title: comparisonPrompt.slice(0, 80) || "Model comparison",
           prompt: comparisonPrompt,
           system_prompt: comparisonSystem,
-          mode: comparisonMode,
-          targets: selectedProviderTargets.map((provider) => ({ provider: provider.id, model: provider.model })),
+          targets: targets.map(({ provider, model }) => ({ provider, model })),
         }),
       })
       setComparisons((current) => [result, ...current])
@@ -452,45 +455,38 @@ function FeatureWorkspaceContent({
   const header =
     view === "Compare models"
       ? {
-          icon: GitCompare,
           title: "Compare models",
-          description: "Run the same resolved prompt across providers and retain observed outcomes.",
+          description: "Send one prompt to several models and read the replies side by side.",
         }
       : view === "Prompt library"
         ? {
-            icon: BookOpen,
             title: "Prompt library",
-            description: "Store reusable templates with version history and one-click rollback.",
+            description: "Save prompts you reuse. Every edit is kept, so you can go back to any version.",
           }
         : view === "Cost analytics"
           ? {
-              icon: BarChart3,
               title: "Cost analytics",
-              description: "Aggregate tokens, latency, and estimated known-model spend across runs and comparisons.",
+              description: "What your runs, comparisons and test suites have used so far.",
             }
           : view === "Evaluations"
             ? {
-                icon: ListChecks,
                 title: "Evaluations",
-                description: "Persist deterministic assertions against a response for repeatable checks.",
+                description: "Check a reply against a rule, such as valid JSON or required text, and keep the result.",
               }
             : {
-                icon: Download,
                 title: "Exports",
-                description: "Download a saved conversation and its run telemetry in a portable format.",
+                description: "Download a conversation with its response times, tokens and costs.",
               }
-  const HeaderIcon = header.icon
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
-      <div className="mx-auto max-w-6xl">
+    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 lg:py-9">
+      <div className="mx-auto max-w-6xl pb-10">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <HeaderIcon className="size-4" />
-              <h1 className="text-lg font-semibold tracking-tight">{header.title}</h1>
+              <h1 className="text-[1.75rem] leading-tight font-semibold">{header.title}</h1>
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">{header.description}</p>
+            <p className="mt-1.5 max-w-2xl text-muted-foreground">{header.description}</p>
           </div>
           {view !== "Exports" && (
             <Button
@@ -508,19 +504,19 @@ function FeatureWorkspaceContent({
             </Button>
           )}
         </div>
-        {notice && <div className="mt-4 border bg-muted px-3 py-2 text-xs">{notice}</div>}
+        {notice && <div className="mt-5 rounded-lg bg-accent px-4 py-3 text-sm text-accent-foreground">{notice}</div>}
 
         {/* COMPARE MODELS */}
         {view === "Compare models" && (
-          <div className="mt-6 grid gap-6 xl:grid-cols-[360px_minmax(0,1fr)]">
+          <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 xl:grid-cols-[360px_minmax(0,1fr)]">
             <form onSubmit={submitComparison} className="space-y-4">
               <Card className="border">
                 <CardHeader className="border-b">
                   <CardTitle>New comparison</CardTitle>
-                  <CardDescription>Demo mode is deterministic. Live mode only runs configured providers.</CardDescription>
+                  <CardDescription>Pick two to five models. They can come from the same provider.</CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-4 pt-4">
-                  <label className="block text-xs font-medium">
+                <CardContent className="space-y-4">
+                  <label className="block text-sm font-medium">
                     Prompt
                     <Textarea
                       value={comparisonPrompt}
@@ -528,7 +524,7 @@ function FeatureWorkspaceContent({
                       className="mt-2 h-28 resize-none"
                     />
                   </label>
-                  <label className="block text-xs font-medium">
+                  <label className="block text-sm font-medium">
                     System instruction
                     <Textarea
                       value={comparisonSystem}
@@ -536,43 +532,59 @@ function FeatureWorkspaceContent({
                       className="mt-2 h-20 resize-none"
                     />
                   </label>
-                  <label className="block text-xs font-medium">
-                    Mode
-                    <select
-                      value={comparisonMode}
-                      onChange={(event) => setComparisonMode(event.target.value as RunMode)}
-                      className="mt-2 h-9 w-full border bg-background px-2 text-xs outline-none"
-                    >
-                      <option value="demo">Demo</option>
-                      <option value="live">Live</option>
-                    </select>
-                  </label>
                   <div>
-                    <p className="text-xs font-medium">
-                      Targets <span className="text-muted-foreground">({selectedTargets.length}/5)</span>
-                    </p>
-                    <div className="mt-2 grid gap-2">
-                      {providers.map((provider) => (
-                        <button
-                          type="button"
-                          onClick={() => toggleTarget(provider.id)}
-                          key={provider.id}
-                          className={`flex items-center justify-between border px-2.5 py-2 text-left text-xs transition-colors ${
-                            selectedTargets.includes(provider.id)
-                              ? "border-foreground bg-muted"
-                              : "hover:bg-muted/50"
-                          }`}
-                        >
-                          <span>
-                            {provider.name} · <span className="font-mono">{provider.model}</span>
-                          </span>
-                          {selectedTargets.includes(provider.id) && <CheckCircle2 className="size-3.5" />}
-                        </button>
+                    <div className="flex items-center justify-between">
+                      <p className="text-sm font-medium">
+                        Models <span className="text-muted-foreground">({targets.length}/5)</span>
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onPress={addTarget}
+                        isDisabled={!configuredProviders.length || targets.length >= 5}
+                      >
+                        <Plus /> Add
+                      </Button>
+                    </div>
+                    <div className="mt-2 space-y-2">
+                      {targets.map((target) => (
+                        <div key={target.key} className="space-y-2 rounded-lg bg-muted p-3">
+                          <div className="flex gap-2">
+                            <ProviderSelect
+                              providers={providers}
+                              value={target.provider}
+                              onChange={(provider) => updateTarget(target.key, { provider, model: "" })}
+                            />
+                            {targets.length > 2 && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                onPress={() => setEditedTargets(targets.filter((row) => row.key !== target.key))}
+                                aria-label="Remove target"
+                              >
+                                <Trash2 />
+                              </Button>
+                            )}
+                          </div>
+                          <ModelPicker
+                            key={target.provider}
+                            provider={providers.find((provider) => provider.id === target.provider)}
+                            value={target.model}
+                            onChange={(model) => updateTarget(target.key, { model })}
+                          />
+                        </div>
                       ))}
+                      {!targets.length && (
+                        <p className="border rounded-lg border-dashed p-4 text-sm text-muted-foreground">
+                          Configure a provider in .env and restart the API to compare models.
+                        </p>
+                      )}
                     </div>
                   </div>
-                  <Button type="submit" className="w-full" isDisabled={isLoading || selectedTargets.length < 2}>
-                    <GitCompare /> {isLoading ? "Comparing…" : "Compare selected"}
+                  <Button type="submit" className="w-full" isDisabled={isLoading || targets.length < 2}>
+                    <GitCompare /> {isLoading ? "Comparing…" : "Compare"}
                   </Button>
                 </CardContent>
               </Card>
@@ -597,7 +609,7 @@ function FeatureWorkspaceContent({
                           <CardTitle className="text-sm">{comparison.title}</CardTitle>
                           <div className="flex items-center gap-2">
                             <Badge variant="outline">
-                              {comparison.mode} · {comparison.results.length} models
+                              {comparison.results.length} models
                             </Badge>
                             <Button
                               variant="ghost"
@@ -612,40 +624,42 @@ function FeatureWorkspaceContent({
                         </div>
                         <CardDescription className="line-clamp-2">{comparison.prompt}</CardDescription>
                       </CardHeader>
-                      <CardContent className="grid gap-3 pt-4 lg:grid-cols-2">
+                      <CardContent className="grid grid-cols-[minmax(0,1fr)] gap-3 lg:grid-cols-2">
                         {comparison.results.map((result) => {
                           const isFastest = minLatency !== null && result.latency_ms === minLatency && completedResults.length > 1
                           const isLowestCost =
                             minCost !== null && result.cost_usd === minCost && pricedResults.length > 1
 
                           return (
-                            <article key={result.id} className="flex flex-col justify-between border bg-muted/20 p-3">
+                            <article key={result.id} className="flex min-w-0 flex-col justify-between rounded-lg border p-4 [&_.prose-reply]:text-sm [&_.prose-reply]:leading-6">
                               <div>
                                 <div className="flex items-center justify-between gap-2">
-                                  <p className="font-mono text-xs font-medium">
+                                  <p className="font-mono text-sm font-medium">
                                     {result.provider} / {result.model}
                                   </p>
                                   <div className="flex items-center gap-1">
                                     {isFastest && (
-                                      <Badge variant="secondary" className="text-[9px] gap-0.5 px-1 py-0">
+                                      <Badge variant="secondary" className="text-[13px] gap-0.5 px-1 py-0">
                                         <Zap className="size-2.5 text-amber-500" /> Fastest
                                       </Badge>
                                     )}
                                     {isLowestCost && (
-                                      <Badge variant="outline" className="text-[9px] px-1 py-0 border-emerald-500 text-emerald-600 dark:text-emerald-400">
-                                        Best value
+                                      <Badge variant="outline" className="text-[13px] px-1 py-0 border-success/40 text-success">
+                                        Lowest cost
                                       </Badge>
                                     )}
-                                    <Badge variant={result.status === "complete" ? "secondary" : "destructive"}>
-                                      {result.status}
-                                    </Badge>
+                                    {result.status === "error" && <Badge variant="destructive">Failed</Badge>}
                                   </div>
                                 </div>
-                                <p className="mt-2 line-clamp-6 whitespace-pre-wrap text-xs leading-5">
-                                  {result.error ?? result.response}
-                                </p>
+                                <div className="mt-3 max-h-96 overflow-y-auto pr-1">
+                                  {result.error ? (
+                                    <p className="text-sm break-words text-destructive">{result.error}</p>
+                                  ) : (
+                                    <MarkdownMessage content={result.response} />
+                                  )}
+                                </div>
                               </div>
-                              <div className="mt-3 flex items-center justify-between border-t pt-2 text-[10px] text-muted-foreground">
+                              <div className="mt-3 flex items-center justify-between border-t pt-2 text-[13px] text-muted-foreground">
                                 <div className="flex gap-3">
                                   <span>{(result.latency_ms / 1000).toFixed(1)}s</span>
                                   <span>{formatTokens(result.prompt_tokens + result.completion_tokens)} tokens</span>
@@ -689,8 +703,8 @@ function FeatureWorkspaceContent({
                 })
               ) : (
                 <Card className="border">
-                  <CardContent className="py-12 text-center text-xs text-muted-foreground">
-                    Run a comparison to retain side-by-side responses and telemetry.
+                  <CardContent className="py-12 text-center text-sm text-muted-foreground">
+                    Your comparisons will appear here.
                   </CardContent>
                 </Card>
               )}
@@ -700,7 +714,7 @@ function FeatureWorkspaceContent({
 
         {/* PROMPT LIBRARY */}
         {view === "Prompt library" && (
-          <div className="mt-6 grid gap-6 xl:grid-cols-[280px_minmax(0,1fr)_240px]">
+          <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 xl:grid-cols-[280px_minmax(0,1fr)_240px]">
             <div>
               <Button onPress={newPrompt} size="sm" className="w-full">
                 <Plus /> New template
@@ -718,11 +732,11 @@ function FeatureWorkspaceContent({
                       <button
                         key={cat}
                         onClick={() => setSelectedCategory(cat)}
-                        className={`rounded-none border px-2 py-0.5 text-[10px] uppercase transition-colors ${
+                        className={`rounded-full border px-3 py-0.5 text-[13px] transition-colors ${
                           selectedCategory === cat ? "border-foreground bg-muted font-medium" : "text-muted-foreground"
                         }`}
                       >
-                        {cat}
+                        {cat === "all" ? "All" : cat}
                       </button>
                     ))}
                   </div>
@@ -733,23 +747,23 @@ function FeatureWorkspaceContent({
                   filteredPrompts.map((prompt) => (
                     <div
                       key={prompt.id}
-                      className={`group flex items-center justify-between border p-2.5 transition-colors ${
-                        selectedPrompt?.id === prompt.id ? "border-foreground bg-muted" : "hover:bg-muted/50"
+                      className={`group flex items-center justify-between gap-1 rounded-lg border bg-card p-3 transition-colors ${
+                        selectedPrompt?.id === prompt.id ? "border-primary bg-accent" : "hover:border-input hover:bg-muted"
                       }`}
                     >
                       <button
                         onClick={() => void selectPrompt(prompt.id)}
                         className="min-w-0 flex-1 text-left"
                       >
-                        <p className="truncate text-xs font-medium">{prompt.title}</p>
-                        <p className="mt-1 text-[10px] text-muted-foreground">
+                        <p className="truncate text-sm font-medium">{prompt.title}</p>
+                        <p className="mt-1 text-[13px] text-muted-foreground">
                           {prompt.category} · v{prompt.latest_version}
                         </p>
                       </button>
                       <Button
                         variant="ghost"
                         size="icon-xs"
-                        className="opacity-0 group-hover:opacity-100 hover:text-destructive"
+                        className="group-hover:opacity-100 focus-visible:opacity-100 lg:opacity-0 hover:text-destructive"
                         onPress={() => void deletePrompt(prompt.id)}
                         aria-label={`Delete ${prompt.title}`}
                       >
@@ -758,7 +772,7 @@ function FeatureWorkspaceContent({
                     </div>
                   ))
                 ) : (
-                  <p className="border border-dashed p-3 text-xs text-muted-foreground">
+                  <p className="border rounded-lg border-dashed p-4 text-sm text-muted-foreground">
                     {promptSearch ? "No matching templates." : "Save a template to build your library."}
                   </p>
                 )}
@@ -772,11 +786,11 @@ function FeatureWorkspaceContent({
                     <CardTitle>{selectedPrompt ? "Edit template" : "New template"}</CardTitle>
                     {selectedPrompt && <Badge variant="outline">v{selectedPrompt.latest_version}</Badge>}
                   </div>
-                  <CardDescription>Changes to prompt text or system instructions create a new revision.</CardDescription>
+                  <CardDescription>Changing the prompt or system instruction saves a new version.</CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-4 pt-4">
+                <CardContent className="space-y-4">
                   <div className="grid gap-3 sm:grid-cols-2">
-                    <label className="text-xs font-medium">
+                    <label className="text-sm font-medium">
                       Name
                       <Input
                         value={draft.title}
@@ -785,7 +799,7 @@ function FeatureWorkspaceContent({
                         required
                       />
                     </label>
-                    <label className="text-xs font-medium">
+                    <label className="text-sm font-medium">
                       Category
                       <Input
                         value={draft.category}
@@ -795,7 +809,7 @@ function FeatureWorkspaceContent({
                       />
                     </label>
                   </div>
-                  <label className="block text-xs font-medium">
+                  <label className="block text-sm font-medium">
                     Description
                     <Input
                       value={draft.description}
@@ -803,7 +817,7 @@ function FeatureWorkspaceContent({
                       className="mt-2"
                     />
                   </label>
-                  <label className="block text-xs font-medium">
+                  <label className="block text-sm font-medium">
                     Tags <span className="text-muted-foreground">(comma separated)</span>
                     <Input
                       value={draft.tags}
@@ -812,21 +826,21 @@ function FeatureWorkspaceContent({
                       placeholder="kubernetes, deployment"
                     />
                   </label>
-                  <label className="block text-xs font-medium">
+                  <label className="block text-sm font-medium">
                     Prompt
                     <Textarea
                       value={draft.content}
                       onChange={(event) => setDraft({ ...draft, content: event.target.value })}
-                      className="mt-2 h-40 resize-y font-mono text-xs"
+                      className="mt-2 h-40 resize-y font-mono text-sm"
                       required
                     />
                   </label>
-                  <label className="block text-xs font-medium">
+                  <label className="block text-sm font-medium">
                     System instruction
                     <Textarea
                       value={draft.system_prompt}
                       onChange={(event) => setDraft({ ...draft, system_prompt: event.target.value })}
-                      className="mt-2 h-24 resize-y font-mono text-xs"
+                      className="mt-2 h-24 resize-y font-mono text-sm"
                     />
                   </label>
                   <div className="flex flex-wrap gap-2">
@@ -858,14 +872,14 @@ function FeatureWorkspaceContent({
             </form>
 
             <div>
-              <p className="text-[10px] font-medium tracking-[0.12em] text-muted-foreground uppercase">Version history</p>
+              <p className="text-[13px] text-muted-foreground">Version history</p>
               <div className="mt-3 space-y-2">
                 {selectedPrompt?.revisions.length ? (
                   selectedPrompt.revisions.map((revision) => (
                     <Card key={revision.id} size="sm" className="border">
                       <CardContent>
                         <div className="flex items-center justify-between gap-2">
-                          <p className="text-xs font-medium">Version {revision.version}</p>
+                          <p className="text-sm font-medium">Version {revision.version}</p>
                           {revision.version !== selectedPrompt.latest_version && (
                             <Button
                               onPress={() => void restoreRevision(revision.version)}
@@ -877,14 +891,14 @@ function FeatureWorkspaceContent({
                             </Button>
                           )}
                         </div>
-                        <p className="mt-1 text-[10px] text-muted-foreground">
+                        <p className="mt-1 text-[13px] text-muted-foreground">
                           {revision.change_note ?? "Saved revision"}
                         </p>
                       </CardContent>
                     </Card>
                   ))
                 ) : (
-                  <p className="text-xs text-muted-foreground">Select a template to inspect its revisions.</p>
+                  <p className="text-sm text-muted-foreground">Choose a template to see its versions.</p>
                 )}
               </div>
             </div>
@@ -896,38 +910,37 @@ function FeatureWorkspaceContent({
           <div className="mt-6">
             {analytics ? (
               <>
-                <div className="grid gap-px border bg-border sm:grid-cols-3">
-                  <div className="bg-card p-4">
-                    <p className="text-[10px] tracking-[0.12em] text-muted-foreground uppercase">Executed runs</p>
-                    <p className="mt-2 font-mono text-xl">{analytics.total_runs}</p>
+                <div className="grid gap-px overflow-hidden rounded-xl border bg-border sm:grid-cols-3">
+                  <div className="bg-card p-5">
+                    <p className="text-[13px] text-muted-foreground">Runs</p>
+                    <p className="mt-2 text-2xl font-semibold tabular-nums">{analytics.total_runs}</p>
                   </div>
-                  <div className="bg-card p-4">
-                    <p className="text-[10px] tracking-[0.12em] text-muted-foreground uppercase">Tokens</p>
-                    <p className="mt-2 font-mono text-xl">{formatTokens(analytics.total_tokens)}</p>
+                  <div className="bg-card p-5">
+                    <p className="text-[13px] text-muted-foreground">Tokens</p>
+                    <p className="mt-2 text-2xl font-semibold tabular-nums">{formatTokens(analytics.total_tokens)}</p>
                   </div>
-                  <div className="bg-card p-4">
-                    <p className="text-[10px] tracking-[0.12em] text-muted-foreground uppercase">Known-model estimate</p>
-                    <p className="mt-2 font-mono text-xl">{formatCost(analytics.total_cost_usd)}</p>
+                  <div className="bg-card p-5">
+                    <p className="text-[13px] text-muted-foreground">Estimated cost</p>
+                    <p className="mt-2 text-2xl font-semibold tabular-nums">{formatCost(analytics.total_cost_usd)}</p>
                   </div>
                 </div>
 
                 <Card className="mt-6 border">
                   <CardHeader className="border-b">
-                    <CardTitle>Usage by provider and model</CardTitle>
+                    <CardTitle>Usage by model</CardTitle>
                     <CardDescription>
-                      Costs are token-based estimates for catalogued models; unknown/local model costs remain
-                      unavailable.
+                      Costs are estimated from published prices and stay blank for local or unpriced models.
                     </CardDescription>
                   </CardHeader>
-                  <CardContent className="overflow-x-auto p-0">
-                    <table className="w-full min-w-[640px] text-left text-xs">
-                      <thead className="border-b bg-muted/35 text-[10px] tracking-[0.1em] text-muted-foreground uppercase">
+                  <CardContent className="-mt-5 -mb-5 overflow-x-auto p-0">
+                    <table className="w-full min-w-[640px] text-left text-sm">
+                      <thead className="border-b bg-muted text-[13px] text-muted-foreground">
                         <tr>
-                          <th className="p-3">Provider / model</th>
+                          <th className="p-3">Model</th>
                           <th className="p-3 text-right">Runs</th>
                           <th className="p-3 text-right">Tokens</th>
-                          <th className="p-3 text-right">Token share</th>
-                          <th className="p-3 text-right">Average latency</th>
+                          <th className="p-3 text-right">Share of tokens</th>
+                          <th className="p-3 text-right">Average time</th>
                           <th className="p-3 text-right">Cost</th>
                         </tr>
                       </thead>
@@ -942,30 +955,30 @@ function FeatureWorkspaceContent({
                                 <span className="font-medium">{item.provider}</span>{" "}
                                 <span className="font-mono text-muted-foreground">/ {item.model}</span>
                               </td>
-                              <td className="p-3 text-right font-mono">{item.runs}</td>
-                              <td className="p-3 text-right font-mono">{formatTokens(item.tokens)}</td>
+                              <td className="p-3 text-right tabular-nums">{item.runs}</td>
+                              <td className="p-3 text-right tabular-nums">{formatTokens(item.tokens)}</td>
                               <td className="p-3 text-right">
                                 <div className="flex items-center justify-end gap-2">
-                                  <div className="h-1.5 w-16 overflow-hidden bg-muted">
+                                  <div className="h-1.5 w-16 overflow-hidden rounded-full bg-secondary">
                                     <div
-                                      className="h-full bg-foreground"
+                                      className="h-full bg-primary"
                                       style={{ width: `${Math.min(100, percentage)}%` }}
                                     />
                                   </div>
-                                  <span className="font-mono text-[10px] text-muted-foreground">{percentage}%</span>
+                                  <span className="font-mono text-[13px] text-muted-foreground">{percentage}%</span>
                                 </div>
                               </td>
-                              <td className="p-3 text-right font-mono">
+                              <td className="p-3 text-right tabular-nums">
                                 {(item.average_latency_ms / 1000).toFixed(1)}s
                               </td>
-                              <td className="p-3 text-right font-mono">{formatCost(item.total_cost_usd)}</td>
+                              <td className="p-3 text-right tabular-nums">{formatCost(item.total_cost_usd)}</td>
                             </tr>
                           )
                         })}
                       </tbody>
                     </table>
                     {!analytics.by_model.length && (
-                      <p className="p-8 text-center text-xs text-muted-foreground">
+                      <p className="p-8 text-center text-sm text-muted-foreground">
                         Run a prompt or comparison to populate cost analytics.
                       </p>
                     )}
@@ -974,7 +987,7 @@ function FeatureWorkspaceContent({
               </>
             ) : (
               <Card className="border">
-                <CardContent className="py-10 text-center text-xs text-muted-foreground">
+                <CardContent className="py-10 text-center text-sm text-muted-foreground">
                   Loading analytics…
                 </CardContent>
               </Card>
@@ -984,15 +997,15 @@ function FeatureWorkspaceContent({
 
         {/* EVALUATIONS */}
         {view === "Evaluations" && (
-          <div className="mt-6 grid gap-6 lg:grid-cols-[390px_minmax(0,1fr)]">
+          <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[390px_minmax(0,1fr)]">
             <form onSubmit={submitEvaluation}>
               <Card className="border">
                 <CardHeader className="border-b">
                   <CardTitle>Evaluate a response</CardTitle>
-                  <CardDescription>Store an assertion result for a model response or manually supplied text.</CardDescription>
+                  <CardDescription>Paste any reply and choose the rule it should meet.</CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-4 pt-4">
-                  <label className="block text-xs font-medium">
+                <CardContent className="space-y-4">
+                  <label className="block text-sm font-medium">
                     Evaluation name
                     <Input
                       value={evaluationTitle}
@@ -1000,8 +1013,8 @@ function FeatureWorkspaceContent({
                       className="mt-2"
                     />
                   </label>
-                  <label className="block text-xs font-medium">
-                    Response under test
+                  <label className="block text-sm font-medium">
+                    Reply to check
                     <Textarea
                       value={evaluationOutput}
                       onChange={(event) => setEvaluationOutput(event.target.value)}
@@ -1010,12 +1023,12 @@ function FeatureWorkspaceContent({
                     />
                   </label>
                   <div className="grid grid-cols-2 gap-3">
-                    <label className="text-xs font-medium">
-                      Assertion
+                    <label className="text-sm font-medium">
+                      Rule
                       <select
                         value={assertionType}
                         onChange={(event) => setAssertionType(event.target.value)}
-                        className="mt-2 h-9 w-full border bg-background px-2 text-xs outline-none"
+                        className="field-select mt-2"
                       >
                         <option value="contains">Contains text</option>
                         <option value="not_contains">Does not contain</option>
@@ -1025,7 +1038,7 @@ function FeatureWorkspaceContent({
                       </select>
                     </label>
                     {assertionType !== "json_valid" && (
-                      <label className="text-xs font-medium">
+                      <label className="text-sm font-medium">
                         Expected {assertionType === "max_length" ? "characters" : "value"}
                         <Input
                           value={assertionValue}
@@ -1049,7 +1062,7 @@ function FeatureWorkspaceContent({
                   <Card key={evaluation.id} className="border">
                     <CardContent className="pt-4">
                       <div className="flex items-center justify-between gap-3">
-                        <p className="text-xs font-medium">{evaluation.title}</p>
+                        <p className="text-sm font-medium">{evaluation.title}</p>
                         <div className="flex items-center gap-2">
                           <Badge variant={evaluation.passed ? "secondary" : "destructive"}>
                             {evaluation.passed ? "Passed" : "Failed"}
@@ -1067,8 +1080,8 @@ function FeatureWorkspaceContent({
                       </div>
                       <div className="mt-3 space-y-2">
                         {evaluation.results.map((result) => (
-                          <div key={result.id} className="flex gap-2 border-l-2 border-muted pl-2 text-xs">
-                            <span className={result.passed ? "text-emerald-600" : "text-destructive"}>
+                          <div key={result.id} className="flex gap-2 text-sm">
+                            <span className={result.passed ? "text-success" : "text-destructive"}>
                               {result.passed ? (
                                 <CheckCircle2 className="size-3.5" />
                               ) : (
@@ -1076,7 +1089,7 @@ function FeatureWorkspaceContent({
                               )}
                             </span>
                             <div>
-                              <p className="font-medium">{result.assertion_type}</p>
+                              <p className="font-medium">{assertionLabels[result.assertion_type] ?? result.assertion_type}</p>
                               <p className="mt-0.5 text-muted-foreground">{result.detail}</p>
                             </div>
                           </div>
@@ -1087,8 +1100,8 @@ function FeatureWorkspaceContent({
                 ))
               ) : (
                 <Card className="border">
-                  <CardContent className="py-12 text-center text-xs text-muted-foreground">
-                    Run a deterministic check to create an evaluation record.
+                  <CardContent className="py-12 text-center text-sm text-muted-foreground">
+                    Your evaluation results will appear here.
                   </CardContent>
                 </Card>
               )}
@@ -1103,17 +1116,16 @@ function FeatureWorkspaceContent({
               <CardHeader className="border-b">
                 <CardTitle>Export a saved run</CardTitle>
                 <CardDescription>
-                  Each file includes conversation messages; Markdown, CSV, and JSON also include persisted telemetry
-                  where applicable.
+                  Every format includes the messages. Markdown, CSV and JSON also include run statistics.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="space-y-4 pt-4">
-                <label className="block text-xs font-medium">
+              <CardContent className="space-y-4">
+                <label className="block text-sm font-medium">
                   Saved run
                   <select
                     value={exportConversationId}
                     onChange={(event) => setExportConversationId(event.target.value)}
-                    className="mt-2 h-9 w-full border bg-background px-2 text-xs outline-none"
+                    className="field-select mt-2"
                   >
                     <option value="">Choose a run…</option>
                     {conversations.map((conversation) => (
@@ -1123,12 +1135,12 @@ function FeatureWorkspaceContent({
                     ))}
                   </select>
                 </label>
-                <label className="block text-xs font-medium">
+                <label className="block text-sm font-medium">
                   Format
                   <select
                     value={exportFormat}
                     onChange={(event) => setExportFormat(event.target.value)}
-                    className="mt-2 h-9 w-full border bg-background px-2 text-xs outline-none"
+                    className="field-select mt-2"
                   >
                     <option value="markdown">Markdown (.md)</option>
                     <option value="json">JSON (.json)</option>
@@ -1143,7 +1155,7 @@ function FeatureWorkspaceContent({
                   <Download /> {isLoading ? "Preparing…" : "Download export"}
                 </Button>
                 {!conversations.length && (
-                  <p className="text-xs text-muted-foreground">Run and save a prompt before exporting it.</p>
+                  <p className="text-sm text-muted-foreground">Run and save a prompt before exporting it.</p>
                 )}
               </CardContent>
             </Card>
