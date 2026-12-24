@@ -21,6 +21,15 @@ Build once • Compare any model • Evaluate responses • Track costs • Expe
 <img src="https://img.shields.io/badge/Next.js-Frontend-black?style=for-the-badge"/>
 </p>
 
+<p align="center">
+<a href="./assets/screenshots/playground.webp">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="./assets/screenshots/playground-dark.webp">
+<img src="./assets/screenshots/playground.webp" alt="The PromptDeck playground: a code review reply with highlighted code and a table, beside the model settings" width="100%">
+</picture>
+</a>
+</p>
+
 ---
 
 ## ✨ Overview
@@ -46,6 +55,97 @@ AI developers currently stitch together multiple disconnected tools:
 - Notes apps for prompt storage
 
 PromptDeck consolidates these into one platform instead of one more tab.
+
+---
+
+## 📸 Screenshots
+
+Click any picture to see it full size. They show the real app with sample data; `demo-large` and `demo-small` stand in for the models you connect.
+
+### Compare models side by side
+
+Send one prompt to up to five models and see each reply with its speed, tokens and cost.
+
+<a href="./assets/screenshots/compare-models.webp"><img src="./assets/screenshots/compare-models.webp" alt="Compare models: one prompt answered by two models side by side, with the faster one marked" width="100%"></a>
+
+### Keep and improve prompts
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/prompt-library.webp"><img src="./assets/screenshots/prompt-library.webp" alt="Prompt library with five saved prompts and category filters"></a>
+<p><b>Prompt library</b><br>Save prompts by category, with blanks to fill in each time.</p>
+</td>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/prompt-versions.webp"><img src="./assets/screenshots/prompt-versions.webp" alt="Two versions of a prompt compared line by line"></a>
+<p><b>Version history</b><br>Compare any version with the current one, line by line, and restore it.</p>
+</td>
+</tr>
+</table>
+
+### Check quality before you ship
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/test-suites.webp"><img src="./assets/screenshots/test-suites.webp" alt="Test suite results: three cases against two models"></a>
+<p><b>Test suites</b><br>Run the same cases on several models and see which ones pass.</p>
+</td>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/evaluations.webp"><img src="./assets/screenshots/evaluations.webp" alt="An evaluation where a reply meets one of two rules"></a>
+<p><b>Evaluations</b><br>Check a single reply against your own rules, without calling a model.</p>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/safety-checks.webp"><img src="./assets/screenshots/safety-checks.webp" alt="Safety check marking an email address, a phone number and a password"></a>
+<p><b>Safety checks</b><br>Find keys, passwords and personal details before a prompt leaves your hands.</p>
+</td>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/exports.webp"><img src="./assets/screenshots/exports.webp" alt="Export screen previewing a run as Markdown"></a>
+<p><b>Exports</b><br>Preview a run as Markdown, a web page, CSV or JSON, then download it.</p>
+</td>
+</tr>
+</table>
+
+### See what you ran and what it cost
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/usage.webp"><img src="./assets/screenshots/usage.webp" alt="Usage screen with a daily token chart and a table by model"></a>
+<p><b>Usage and cost</b><br>Daily tokens, runs and estimated cost, with a breakdown by model.</p>
+</td>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/run-history.webp"><img src="./assets/screenshots/run-history.webp" alt="Run history grouped by day with pinned runs first"></a>
+<p><b>Run history</b><br>Every conversation, searchable by title, prompt or reply.</p>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/providers.webp"><img src="./assets/screenshots/providers.webp" alt="Providers screen with one connected provider and four to add"></a>
+<p><b>Providers</b><br>Test connected keys and see how to add the rest.</p>
+</td>
+<td width="50%" valign="top">
+<a href="./assets/screenshots/command-menu.webp"><img src="./assets/screenshots/command-menu.webp" alt="Command menu open over the playground"></a>
+<p><b>Command menu</b><br>Press Ctrl+K or ⌘K to jump to any screen, run or template.</p>
+</td>
+</tr>
+</table>
+
+### Works on a phone
+
+<p align="center">
+<a href="./assets/screenshots/phone-playground.webp"><img src="./assets/screenshots/phone-playground.webp" alt="Playground on a phone" width="31%"></a>
+<a href="./assets/screenshots/phone-menu.webp"><img src="./assets/screenshots/phone-menu.webp" alt="Navigation menu on a phone" width="31%"></a>
+<a href="./assets/screenshots/phone-history.webp"><img src="./assets/screenshots/phone-history.webp" alt="Run history on a phone" width="31%"></a>
+</p>
+
+<details>
+<summary><b>Sign-in screen for deployed copies</b></summary>
+<br>
+<a href="./assets/screenshots/sign-in.webp"><img src="./assets/screenshots/sign-in.webp" alt="Sign-in screen asking for the workspace password" width="100%"></a>
+</details>
 
 ---
 
@@ -160,13 +260,14 @@ pytest
 
 **Shipped (v0.1–v0.3):**
 - 🤖 Multi-provider chat (OpenAI, Gemini, Claude, Groq, and Ollama via LiteLLM) with live model lists
-- ⚡ Prompt playground — markdown replies, syntax highlighting, variables, temperature/token controls
+- ⚡ Prompt playground — markdown replies, syntax highlighting, fill-in-the-blank `{{variables}}`, temperature/token controls
 - 🔥 Streaming responses with multi-turn context
-- 💬 Conversation history with search, rename, pin and download
+- 💬 Full conversation history with search across titles, prompts and replies, plus rename, pin and download
 - 🔁 Regenerate a reply, or edit your last prompt and run it again
 - ⌨️ Command menu (Ctrl+K or ⌘K) for screens, runs and templates
 - 🔐 Server-side API keys, read from the environment
 - 🔑 Password sign-in for deployed copies
+- 🔗 Every screen and run has its own link, so back, reload and bookmarks work
 - 🚦 Daily, per-minute and per-run usage limits, plus an allowed-models list
 - 🌙 Dark/light mode, responsive UI
 - 🔀 Side-by-side model comparison with stored response, latency, token, and cost data

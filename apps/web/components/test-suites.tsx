@@ -5,13 +5,14 @@ import { ChevronRight, CircleAlert, Pencil, Play, Plus, Trash2 } from "lucide-re
 
 import { describeRule, type DraftRule, draftRule, PassIcon, type Rule, RuleEditor, type RuleResult, RuleResults, toRules } from "@/components/checks"
 import { MarkdownMessage } from "@/components/markdown-message"
-import { ModelPicker, ProviderSelect } from "@/components/model-picker"
+import { ModelPicker } from "@/components/model-picker"
 import { BackButton, ConfirmDialog, EmptyState, ErrorMessage, Screen, ScreenHeader } from "@/components/screen"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { errorText, type Provider, requestJson } from "@/lib/api"
 import { formatDate, formatLatency, formatTokens } from "@/lib/format"
+import { useUnsavedChanges } from "@/lib/unsaved"
 
 type CaseRun = {
   id: string
@@ -215,22 +216,20 @@ function SuiteDetail({
       {suite.description && <p className="mt-1.5 text-muted-foreground">{suite.description}</p>}
 
       <div className="mt-6 flex flex-wrap items-end gap-3 rounded-xl bg-secondary p-4">
-        <div className="w-full sm:w-48">
-          <p className="mb-2 text-sm font-medium">Provider</p>
-          <ProviderSelect
+        <div className="w-full min-w-0 sm:w-96">
+          <p className="mb-2 text-sm font-medium">Model</p>
+          <ModelPicker
             providers={providers}
-            value={provider?.id ?? ""}
-            onChange={(id) => {
+            provider={provider}
+            model={model}
+            isDisabled={isRunning}
+            onChange={(id, name) => {
               setProviderId(id)
-              setModel("")
+              setModel(name)
             }}
           />
         </div>
-        <div className="w-full min-w-0 sm:w-80">
-          <p className="mb-2 text-sm font-medium">Model</p>
-          <ModelPicker key={provider?.id} provider={provider} value={model} onChange={setModel} />
-        </div>
-        <Button onPress={() => void start()} isDisabled={isRunning || !provider || !model} className="max-sm:w-full">
+        <Button onPress={() => void start()} isDisabled={isRunning || !provider || !model} size="lg" className="max-sm:w-full">
           <Play /> {isRunning ? `Running ${suite.cases.length} cases…` : `Run ${suite.cases.length} ${suite.cases.length === 1 ? "case" : "cases"}`}
         </Button>
       </div>
@@ -407,6 +406,7 @@ function SuiteEditor({ suite, onClose, onSaved }: { suite: Suite | null; onClose
   }
   const snapshot = JSON.stringify(body)
   const [initialSnapshot] = useState(snapshot)
+  useUnsavedChanges(snapshot !== initialSnapshot)
 
   function updateCase(key: number, change: Partial<DraftCase>) {
     setCases((current) => current.map((item) => (item.key === key ? { ...item, ...change } : item)))

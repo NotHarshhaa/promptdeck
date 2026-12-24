@@ -3,7 +3,9 @@
 import { type KeyboardEvent, useCallback, useEffect, useState } from "react"
 import { RefreshCw } from "lucide-react"
 
+import { ErrorMessage, Screen, ScreenHeader } from "@/components/screen"
 import { Button } from "@/components/ui/button"
+import { Segmented } from "@/components/ui/segmented"
 import { errorText, requestJson } from "@/lib/api"
 import { formatCost, formatLatency, formatTokens } from "@/lib/format"
 
@@ -33,25 +35,6 @@ function dayLabel(day: string, long = false) {
     day: "numeric",
     month: "short",
   })
-}
-
-function Segments<T extends string | number>({ label, options, value, onChange, render }: { label: string; options: T[]; value: T; onChange: (value: T) => void; render?: (value: T) => string }) {
-  return (
-    <div role="group" aria-label={label} className="flex rounded-lg bg-secondary p-0.5">
-      {options.map((option) => (
-        <button
-          key={option}
-          onClick={() => onChange(option)}
-          aria-pressed={option === value}
-          className={`h-8 rounded-md px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-            option === value ? "bg-card font-medium shadow-sm" : "text-muted-foreground hover:text-foreground"
-          }`}
-        >
-          {render ? render(option) : option}
-        </button>
-      ))}
-    </div>
-  )
 }
 
 /** One measure per day. Arrow keys move the readout, and the table below holds every value. */
@@ -156,22 +139,20 @@ export function AnalyticsView() {
   const activeDays = analytics?.daily.filter((day) => day.runs + day.failed_runs > 0).reverse() ?? []
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 lg:py-9">
-      <div className="mx-auto max-w-6xl pb-10">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div>
-            <h1 className="text-[1.75rem] leading-tight font-semibold">Usage and cost</h1>
-            <p className="mt-1.5 text-muted-foreground">Playground runs, comparisons and test suites together.</p>
-          </div>
+    <Screen>
+      <ScreenHeader
+        title="Usage and cost"
+        description="Playground runs, comparisons and test suites together."
+        actions={
           <div className="flex items-center gap-2">
-            <Segments label="Date range" options={ranges} value={range} onChange={setRange} render={(days) => `${days} days`} />
+            <Segmented label="Date range" options={ranges} value={range} onChange={setRange} render={(days) => `${days} days`} />
             <Button variant="ghost" size="icon" onPress={() => void load()} isDisabled={isLoading} aria-label="Refresh">
               <RefreshCw className={isLoading ? "animate-spin" : ""} />
             </Button>
           </div>
-        </div>
-
-        {error && <p role="alert" className="mt-5 rounded-lg bg-destructive/10 px-4 py-3 text-sm text-destructive">{error}</p>}
+        }
+      />
+      <ErrorMessage>{error}</ErrorMessage>
         {!analytics && !error && <p className="mt-10 text-center text-muted-foreground" role="status">Loading usage…</p>}
 
         {analytics && stats && (
@@ -188,7 +169,7 @@ export function AnalyticsView() {
             <section className="mt-8 rounded-xl border bg-card p-5" aria-labelledby="daily-title">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
                 <h2 id="daily-title" className="font-semibold">{measure} per day</h2>
-                <Segments label="Measure" options={Object.keys(measures) as Measure[]} value={measure} onChange={setMeasure} />
+                <Segmented label="Measure" options={Object.keys(measures) as Measure[]} value={measure} onChange={setMeasure} />
               </div>
               {hasMeasure ? (
                 <DailyChart key={`${range}-${measure}`} days={analytics.daily} measure={measure} />
@@ -275,7 +256,6 @@ export function AnalyticsView() {
             )}
           </>
         )}
-      </div>
-    </div>
+    </Screen>
   )
 }

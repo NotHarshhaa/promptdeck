@@ -1,28 +1,35 @@
 "use client"
 
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react"
-import { Download, Menu, PanelRight, Pencil, Pin, Plus, SlidersHorizontal, X } from "lucide-react"
+import { type FormEvent, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react"
+import { Download, Menu, PanelRight, Pencil, Pin, Plus, SlidersHorizontal, Trash2, X } from "lucide-react"
 
+import { AnalyticsView } from "@/components/analytics-view"
 import { AppSidebar, sections } from "@/components/app-sidebar"
 import { AuthGate } from "@/components/auth-gate"
-import { type Command, CommandMenu } from "@/components/command-menu"
-import { FeatureWorkspace, type FeatureView } from "@/components/feature-workspace"
+import { CommandMenu } from "@/components/command-menu"
+import { CompareModels } from "@/components/compare-models"
+import { Evaluations } from "@/components/evaluations"
+import { ExportsView } from "@/components/exports-view"
 import { InspectorPanel, type InspectorProps } from "@/components/inspector-panel"
+import { ModelPicker } from "@/components/model-picker"
 import { ChatThread, Composer, PlaygroundStart } from "@/components/playground"
+import { PromptLibrary } from "@/components/prompt-library"
+import { ProvidersView } from "@/components/providers-view"
 import { RenameDialog, SavePromptDialog } from "@/components/run-dialogs"
+import { RunHistory } from "@/components/run-history"
+import { SafetyChecks } from "@/components/safety-checks"
+import { ConfirmDialog } from "@/components/screen"
+import { TestSuites } from "@/components/test-suites"
 import { Button } from "@/components/ui/button"
-import { ProvidersView, RunHistoryView } from "@/components/workspace-views"
+import { Drawer } from "@/components/ui/drawer"
+import { IconAction } from "@/components/ui/icon-action"
+import type { SearchItem } from "@/components/ui/search-dialog"
 import { apiFetch, downloadRun, errorText as apiError, type Provider, requestJson, responseError } from "@/lib/api"
 import { readPreferences, writePreferences } from "@/lib/preferences"
-import type { Conversation, Message, MetricsSummary, NavigationItem, PromptVariable, RunMetric, UsageToday } from "@/lib/workspace"
-
-const emptySummary: MetricsSummary = {
-  total_runs: 0,
-  completed_runs: 0,
-  total_tokens: 0,
-  average_latency_ms: 0,
-  total_cost_usd: null,
-}
+import { hashFor, parseHash } from "@/lib/routes"
+import { blanksIn, fillBlanks } from "@/lib/template"
+import { hasUnsavedChanges } from "@/lib/unsaved"
+import type { Conversation, Message, NavigationItem, RunMetric, UsageToday } from "@/lib/workspace"
 
 export default function Page() {
   return <AuthGate>{(onSignOut) => <Workspace onSignOut={onSignOut} />}</AuthGate>
@@ -31,9 +38,9 @@ export default function Page() {
 function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   // Rendered only after sign-in has been checked in the browser, so storage is available here.
   const [saved] = useState(readPreferences)
+  const [initialRoute] = useState(() => parseHash(window.location.hash))
   const [providers, setProviders] = useState<Provider[]>([])
   const [conversations, setConversations] = useState<Conversation[]>([])
-  const [summary, setSummary] = useState<MetricsSummary>(emptySummary)
   const [selectedProviderId, setSelectedProviderId] = useState(saved.providerId)
   const [model, setModel] = useState(saved.model)
   const [conversationId, setConversationId] = useState<string | null>(null)
@@ -45,26 +52,33 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   const [chosenMaxTokens, setMaxTokens] = useState(saved.maxTokens)
   const [usage, setUsage] = useState<UsageToday | null>(null)
   const [lastRun, setLastRun] = useState<RunMetric | null>(null)
-  const [feedback, setFeedback] = useState<Record<string, -1 | 1>>({})
   const [isStreaming, setIsStreaming] = useState(false)
   const [isRefreshing, setIsRefreshing] = useState(false)
-  const [activeNav, setActiveNav] = useState<NavigationItem>("Playground")
+  const [activeNav, setActiveNav] = useState<NavigationItem>(initialRoute.view)
   const [notice, setNotice] = useState<string | null>(null)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [isNavigationOpen, setIsNavigationOpen] = useState(false)
   const [isInspectorOpen, setIsInspectorOpen] = useState(false)
-  const [isVariablePanelOpen, setIsVariablePanelOpen] = useState(false)
   const [isPanelOpen, setIsPanelOpen] = useState(saved.isPanelOpen)
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(saved.isSidebarCollapsed)
   const [menu, setMenu] = useState<"all" | "templates" | null>(null)
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null)
   const [promptToSave, setPromptToSave] = useState<string | null>(null)
   const [isEditingLast, setIsEditingLast] = useState(false)
-  const [variables, setVariables] = useState<PromptVariable[]>([])
+  const [blankValues, setBlankValues] = useState<Record<string, string>>({})
+  const [runToDelete, setRunToDelete] = useState<Conversation | null>(null)
+  const [replyToCheck, setReplyToCheck] = useState<string | null>(null)
+  // What to do once the reader agrees to lose unsaved edits.
+  const [pendingLeave, setPendingLeave] = useState<{ go: () => void } | null>(null)
   const [apiOnline, setApiOnline] = useState<boolean | null>(null)
 
   const abortControllerRef = useRef<AbortController | null>(null)
   // The thread as it was before a turn was replaced, to restore if the new run produces nothing.
   const beforeReplaceRef = useRef<Message[] | null>(null)
+  // Only the run opened last may fill the screen, however slowly the others load.
+  const openingRef = useRef(0)
+  // Blanks the reader was already told about; running again sends them as written.
+  const warnedBlanksRef = useRef("")
 
   const provider = useMemo(
     () =>
@@ -78,19 +92,9 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   async function refreshControlPlane() {
     setIsRefreshing(true)
     try {
-      const [providerResult, conversationResult, metricResult, usageResult] = await Promise.allSettled([
-        apiFetch(`/api/providers`).then(async (response) => {
-          if (!response.ok) throw new Error("Unable to load provider status.")
-          return response.json() as Promise<Provider[]>
-        }),
-        apiFetch(`/api/conversations`).then(async (response) => {
-          if (!response.ok) throw new Error("Unable to load saved runs.")
-          return response.json() as Promise<Conversation[]>
-        }),
-        apiFetch(`/api/metrics/summary`).then(async (response) => {
-          if (!response.ok) throw new Error("Unable to load workspace metrics.")
-          return response.json() as Promise<MetricsSummary>
-        }),
+      const [providerResult, conversationResult, usageResult] = await Promise.allSettled([
+        requestJson<Provider[]>("/api/providers"),
+        requestJson<Conversation[]>("/api/conversations?limit=200"),
         requestJson<UsageToday>("/api/usage"),
       ])
       if (providerResult.status === "fulfilled") {
@@ -105,9 +109,8 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
         setApiOnline(false)
       }
       if (conversationResult.status === "fulfilled") setConversations(conversationResult.value)
-      if (metricResult.status === "fulfilled") setSummary(metricResult.value)
       if (usageResult.status === "fulfilled") setUsage(usageResult.value)
-      if ([providerResult, conversationResult, metricResult, usageResult].some((result) => result.status === "rejected")) {
+      if ([providerResult, conversationResult, usageResult].some((result) => result.status === "rejected")) {
         setNotice("Some workspace data could not be refreshed. Check that the API is running.")
       }
     } finally {
@@ -116,7 +119,10 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   }
 
   useEffect(() => {
-    const initialLoad = window.setTimeout(() => void refreshControlPlane(), 0)
+    const initialLoad = window.setTimeout(() => {
+      void refreshControlPlane()
+      if (initialRoute.runId) void loadConversation(initialRoute.runId)
+    }, 0)
     return () => window.clearTimeout(initialLoad)
     // The control-plane state is loaded once; subsequent runs call this function explicitly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -128,14 +134,35 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
     return () => window.clearTimeout(timer)
   }, [notice])
 
+  // The address names the open screen and run, so back, reload and bookmarks work.
+  const routeHash = hashFor(activeNav, conversationId)
+
   useEffect(() => {
-    function closeDrawers(event: KeyboardEvent) {
-      if (event.key !== "Escape") return
-      setIsNavigationOpen(false)
-      setIsInspectorOpen(false)
+    const current = window.location.hash
+    if (current === routeHash) return
+    // The first screen, and an empty playground that just got its run, are not steps to go back to.
+    const isStep = current !== "" && !(current === hashFor("Playground", null) && routeHash.startsWith(current))
+    window.history[isStep ? "pushState" : "replaceState"](null, "", routeHash)
+  }, [routeHash])
+
+  const followAddress = useEffectEvent(() => {
+    const { view, runId } = parseHash(window.location.hash)
+    if (hashFor(view, runId) === routeHash) return
+    const go = () => {
+      if (runId && runId !== conversationId) void openConversation(runId)
+      else {
+        if (view === "Playground" && !runId && conversationId) clearRun()
+        show(view)
+      }
     }
-    window.addEventListener("keydown", closeDrawers)
-    return () => window.removeEventListener("keydown", closeDrawers)
+    if (hasUnsavedChanges()) window.history.pushState(null, "", routeHash)
+    leave(go)
+  })
+
+  useEffect(() => {
+    const onPopState = () => followAddress()
+    window.addEventListener("popstate", onPopState)
+    return () => window.removeEventListener("popstate", onPopState)
   }, [])
 
   useEffect(() => {
@@ -146,8 +173,9 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
       maxTokens: chosenMaxTokens,
       systemPrompt,
       isPanelOpen,
+      isSidebarCollapsed,
     })
-  }, [provider, selectedProviderId, model, temperature, chosenMaxTokens, systemPrompt, isPanelOpen])
+  }, [provider, selectedProviderId, model, temperature, chosenMaxTokens, systemPrompt, isPanelOpen, isSidebarCollapsed])
 
   useEffect(() => {
     function openMenu(event: KeyboardEvent) {
@@ -159,66 +187,74 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
     return () => window.removeEventListener("keydown", openMenu)
   }, [])
 
-  function startNewRun() {
-    if (isStreaming) {
-      stopStream()
-    }
+  /** Runs `go` now, or after asking if an editor has unsaved changes. */
+  function leave(go: () => void) {
+    if (hasUnsavedChanges()) setPendingLeave({ go })
+    else go()
+  }
+
+  function show(view: NavigationItem) {
+    setActiveNav(view)
+    setReplyToCheck(null)
+    setIsNavigationOpen(false)
+  }
+
+  function clearRun() {
+    if (isStreaming) stopStream()
+    openingRef.current += 1
     setConversationId(null)
     setConversationName("New run")
     setMessages([])
     setLastRun(null)
-    setPrompt("")
     setIsEditingLast(false)
     setNotice(null)
   }
 
+  function startNewRun() {
+    clearRun()
+    setPrompt("")
+  }
+
   function openNewRun() {
-    startNewRun()
-    setActiveNav("Playground")
-    setIsNavigationOpen(false)
+    leave(() => {
+      startNewRun()
+      show("Playground")
+    })
   }
 
   function navigate(destination: NavigationItem) {
-    setActiveNav(destination)
-    setIsNavigationOpen(false)
+    if (destination === activeNav) setIsNavigationOpen(false)
+    else leave(() => show(destination))
   }
 
   async function loadConversation(id: string) {
     if (isStreaming) stopStream()
     if (isEditingLast) cancelEdit()
+    const opening = ++openingRef.current
     try {
-      const response = await apiFetch(`/api/conversations/${id}`)
-      if (!response.ok) throw new Error("Unable to load this run history.")
-      const conversation = (await response.json()) as Conversation
+      const conversation = await requestJson<Conversation>(`/api/conversations/${encodeURIComponent(id)}`)
+      if (opening !== openingRef.current) return
       setConversationId(conversation.id)
       setConversationName(conversation.title)
       setMessages(conversation.messages.filter((message) => message.role !== "system"))
-      setLastRun(null)
+      setLastRun(conversation.messages.findLast((message) => message.metrics)?.metrics ?? null)
       setNotice(null)
     } catch (error) {
-      setNotice(apiError(error))
+      if (opening === openingRef.current) setNotice(apiError(error))
     }
   }
 
   async function openConversation(id: string) {
     await loadConversation(id)
-    setActiveNav("Playground")
-    setIsNavigationOpen(false)
+    show("Playground")
   }
 
   async function deleteConversation(id: string) {
-    try {
-      const res = await apiFetch(`/api/conversations/${id}`, { method: "DELETE" })
-      if (!res.ok) throw new Error("Could not delete run.")
-      setConversations((current) => current.filter((item) => item.id !== id))
-      if (conversationId === id) {
-        startNewRun()
-      }
-      setNotice("Run deleted.")
-      void refreshControlPlane()
-    } catch (error) {
-      setNotice(apiError(error))
-    }
+    await requestJson(`/api/conversations/${id}`, { method: "DELETE" })
+    setConversations((current) => current.filter((item) => item.id !== id))
+    if (conversationId === id) startNewRun()
+    setNotice("Run deleted.")
+    void refreshControlPlane()
   }
 
   async function updateConversation(id: string, change: { title?: string; pinned?: boolean }) {
@@ -251,65 +287,36 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
 
   async function submitRunFeedback(runId: string, rating: -1 | 1) {
     try {
-      const response = await apiFetch(`/api/runs/${runId}/feedback`, {
+      await requestJson(`/api/runs/${runId}/feedback`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ rating }),
       })
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { detail?: string } | null
-        throw new Error(body?.detail ?? "Could not save feedback.")
-      }
-      setFeedback((current) => ({ ...current, [runId]: rating }))
+      setMessages((current) => current.map((message) => (message.metrics?.id === runId ? { ...message, rating } : message)))
     } catch (error) {
       setNotice(apiError(error))
     }
   }
 
-  function selectProvider(providerId: string) {
-    if (providerId !== provider?.id) setModel("")
+  // Stable, because every model picker waits on it to report a default.
+  const chooseModel = useCallback((providerId: string, name: string) => {
     setSelectedProviderId(providerId)
-    setNotice(null)
-  }
-
-  /** Lists every {{name}} in the text that is not listed yet. Returns how many names the text has. */
-  function addVariablesFrom(text: string) {
-    const names = new Set(Array.from(text.matchAll(/\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}/g), (match) => match[1]))
-    if (!names.size) return 0
-    setVariables((current) => {
-      const listed = new Set(current.map((item) => item.name.trim()))
-      const added = [...names].filter((name) => !listed.has(name))
-      return [...current, ...added.map((name) => ({ id: `variable-${name}-${Date.now()}`, name, value: "" }))]
-    })
-    setIsVariablePanelOpen(true)
-    return names.size
-  }
-
-  function extractVariablesFromPrompt() {
-    if (!addVariablesFrom(`${systemPrompt} ${prompt}`)) {
-      setNotice("No variables found. Write one as {{name}} in the prompt or system instruction.")
-    }
-  }
+    setModel(name)
+  }, [])
 
   function loadPrompt(content: string, nextSystemPrompt: string) {
-    setPrompt(content)
-    setSystemPrompt(nextSystemPrompt)
-    setIsEditingLast(false)
-    setActiveNav("Playground")
-    addVariablesFrom(`${nextSystemPrompt} ${content}`)
-    window.setTimeout(() => document.getElementById("prompt")?.focus(), 0)
+    leave(() => {
+      setPrompt(content)
+      setSystemPrompt(nextSystemPrompt)
+      setIsEditingLast(false)
+      show("Playground")
+      window.setTimeout(() => (document.querySelector<HTMLElement>("[data-blank]") ?? document.getElementById("prompt"))?.focus(), 0)
+    })
   }
 
   function cancelEdit() {
     setIsEditingLast(false)
     setPrompt("")
-  }
-
-  function interpolateTemplate(template: string) {
-    return template.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (placeholder, name: string) => {
-      const variable = variables.find((item) => item.name.trim() === name.trim())
-      return variable?.value || placeholder
-    })
   }
 
   function stopStream() {
@@ -332,11 +339,13 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
 
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const input = interpolateTemplate(prompt).trim()
-    const blank = input.match(/\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}/)
-    if (blank && variables.some((item) => item.name.trim() === blank[1])) {
-      setIsVariablePanelOpen(true)
-      setNotice(`Fill in "${blank[1]}" before running, or remove it from the list to send it as written.`)
+    if (!provider || !model || isStreaming) return
+    const input = fillBlanks(prompt, blankValues).trim()
+    const empty = blanksIn(input, fillBlanks(systemPrompt, blankValues))
+    if (empty.length && warnedBlanksRef.current !== empty.join()) {
+      warnedBlanksRef.current = empty.join()
+      document.querySelector<HTMLElement>(`[data-blank="${empty[0]}"]`)?.focus()
+      setNotice(`Fill in ${empty.join(", ")}, or run again to send ${empty.length === 1 ? "it" : "them"} as written.`)
       return
     }
     await runPrompt(input, isEditingLast)
@@ -348,7 +357,7 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   }
 
   async function runPrompt(input: string, replaceLast: boolean) {
-    const resolvedSystemPrompt = interpolateTemplate(systemPrompt)
+    const resolvedSystemPrompt = fillBlanks(systemPrompt, blankValues)
     if (!input || !provider || !model || isStreaming) return
 
     const lastPrompt = replaceLast ? messages.findLastIndex((message) => message.role === "user") : -1
@@ -472,9 +481,8 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
   const inspectorProps: InspectorProps = {
     providers,
     provider,
-    selectProvider,
     model,
-    setModel,
+    onChooseModel: chooseModel,
     temperature,
     setTemperature,
     maxTokens,
@@ -491,17 +499,18 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
     apiOnline,
     conversationId,
     conversations,
+    usage,
     onNavigate: navigate,
     onSearch: () => {
       setIsNavigationOpen(false)
       setMenu("all")
     },
-    onOpenConversation: (id: string) => void openConversation(id),
+    onOpenConversation: (id: string) => leave(() => void openConversation(id)),
     onStartNewRun: openNewRun,
-    onDeleteConversation: (id: string) => void deleteConversation(id),
+    onDeleteConversation: setRunToDelete,
   }
 
-  const commands: Command[] = [
+  const commands: SearchItem[] = [
     { id: "command-new", group: "Actions", label: "New run", icon: Plus, run: openNewRun },
     ...sections.flatMap((section) =>
       section.items.map(({ label, name, icon }) => ({
@@ -513,6 +522,7 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
       }))
     ),
   ]
+  const blanks = blanksIn(systemPrompt, prompt)
   const openRun = conversations.find((conversation) => conversation.id === conversationId)
 
   const isPlayground = activeNav === "Playground"
@@ -520,8 +530,13 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
 
   return (
     <main className="flex h-dvh overflow-hidden">
-      <aside className="hidden w-64 shrink-0 lg:block">
-        <AppSidebar {...sidebarProps} logoId="logo-desktop" />
+      <aside className={`hidden shrink-0 lg:block ${isSidebarCollapsed ? "w-16" : "w-64"}`}>
+        <AppSidebar
+          {...sidebarProps}
+          logoId="logo-desktop"
+          isCollapsed={isSidebarCollapsed}
+          onToggle={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
+        />
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -534,15 +549,10 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
             <>
               {openRun && (
                 <>
-                  <Button variant="ghost" size="icon-sm" onPress={() => togglePin(openRun)} aria-label="Pin run" aria-pressed={openRun.pinned} className={openRun.pinned ? "text-primary" : ""}>
-                    <Pin className={openRun.pinned ? "fill-current" : ""} />
-                  </Button>
-                  <Button variant="ghost" size="icon-sm" onPress={() => setRenaming(openRun)} aria-label="Rename run">
-                    <Pencil />
-                  </Button>
-                  <Button variant="ghost" size="icon-sm" className="max-sm:hidden" onPress={() => exportRun(openRun.id)} aria-label="Download as Markdown">
-                    <Download />
-                  </Button>
+                  <IconAction icon={Pin} size="icon-sm" label={openRun.pinned ? "Unpin run" : "Pin run"} isActive={openRun.pinned} onPress={() => togglePin(openRun)} />
+                  <IconAction icon={Pencil} size="icon-sm" label="Rename run" onPress={() => setRenaming(openRun)} />
+                  <IconAction icon={Download} size="icon-sm" label="Download as Markdown" className="max-sm:hidden" onPress={() => exportRun(openRun.id)} />
+                  <IconAction icon={Trash2} size="icon-sm" label="Delete run" className="max-sm:hidden" onPress={() => setRunToDelete(openRun)} />
                 </>
               )}
               {messages.length > 0 && (
@@ -563,14 +573,17 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
         {isPlayground ? (
           <div className="flex min-h-0 flex-1">
             <section className="flex min-w-0 flex-1 flex-col">
-              <div data-chat-scroll className="min-h-0 flex-1 overflow-y-auto px-4 sm:px-8">
+              <div data-chat-scroll className="min-h-0 flex-1 overflow-y-auto px-4 [scrollbar-gutter:stable_both-edges] sm:px-8">
                 {messages.length ? (
                   <ChatThread
                     messages={messages}
                     copiedId={copiedId}
-                    feedback={feedback}
                     onCopy={(message) => void copyMessage(message)}
-                    onReuse={setPrompt}
+                    onReuse={(content) => loadPrompt(content, systemPrompt)}
+                    onCheck={(content) => {
+                      show("Evaluations")
+                      setReplyToCheck(content)
+                    }}
                     onFeedback={(runId, rating) => void submitRunFeedback(runId, rating)}
                     canChangeLast={!isStreaming && Boolean(provider && model)}
                     onRegenerate={regenerate}
@@ -583,9 +596,9 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
                   />
                 ) : (
                   <PlaygroundStart
-                    onPick={(value) => {
-                      loadPrompt(value, systemPrompt)
-                    }}
+                    recent={[...conversations].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 3)}
+                    onPick={(value) => loadPrompt(value, systemPrompt)}
+                    onOpen={(id) => void openConversation(id)}
                   />
                 )}
               </div>
@@ -606,16 +619,14 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
               <Composer
                 prompt={prompt}
                 setPrompt={setPrompt}
-                modelLabel={provider ? model || "Choose a model" : "No model"}
+                blanks={blanks}
+                blankValues={blankValues}
+                setBlankValue={(name, value) => setBlankValues((current) => ({ ...current, [name]: value }))}
+                modelPicker={<ModelPicker variant="inline" providers={providers} provider={provider} model={model} onChange={chooseModel} />}
                 canRun={Boolean(prompt.trim() && provider && model)}
                 isStreaming={isStreaming}
                 onSubmit={(event) => void submitPrompt(event)}
                 onStop={stopStream}
-                variables={variables}
-                setVariables={setVariables}
-                isVariablePanelOpen={isVariablePanelOpen}
-                setIsVariablePanelOpen={setIsVariablePanelOpen}
-                onDetectVariables={extractVariablesFromPrompt}
                 onOpenTemplates={() => setMenu("templates")}
                 onSavePrompt={() => setPromptToSave(prompt)}
                 isEditing={isEditingLast}
@@ -627,13 +638,11 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
             </aside>
           </div>
         ) : activeNav === "Run history" ? (
-          <RunHistoryView
+          <RunHistory
             conversations={conversations}
-            summary={summary}
-            isRefreshing={isRefreshing}
-            onRefresh={() => void refreshControlPlane()}
             onOpen={(id) => void openConversation(id)}
-            onDelete={(id) => void deleteConversation(id)}
+            onStart={openNewRun}
+            onDelete={setRunToDelete}
             onRename={setRenaming}
             onPin={togglePin}
             onExport={exportRun}
@@ -641,21 +650,36 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
         ) : activeNav === "Providers" ? (
           <ProvidersView
             providers={providers}
-            isRefreshing={isRefreshing}
+            isRefreshing={isRefreshing || apiOnline === null}
             onRefresh={() => void refreshControlPlane()}
             onUse={(id) => {
-              selectProvider(id)
-              setActiveNav("Playground")
+              if (id !== provider?.id) chooseModel(id, "")
+              show("Playground")
             }}
           />
-        ) : (
-          <FeatureWorkspace
-            view={activeNav as FeatureView}
+        ) : activeNav === "Compare models" ? (
+          <CompareModels
             providers={providers}
-            conversations={conversations}
             onRefresh={refreshControlPlane}
-            onUsePrompt={loadPrompt}
+            onOpenProviders={() => show("Providers")}
+            onTry={(content, nextSystemPrompt, choice) => {
+              startNewRun()
+              if (providers.some((item) => item.id === choice.provider && item.configured)) chooseModel(choice.provider, choice.model)
+              loadPrompt(content, nextSystemPrompt)
+            }}
           />
+        ) : activeNav === "Prompt library" ? (
+          <PromptLibrary onUsePrompt={loadPrompt} />
+        ) : activeNav === "Test suites" ? (
+          <TestSuites providers={providers} onRefresh={refreshControlPlane} />
+        ) : activeNav === "Evaluations" ? (
+          <Evaluations conversations={conversations} initialReply={replyToCheck} />
+        ) : activeNav === "Safety checks" ? (
+          <SafetyChecks onUsePrompt={(content) => loadPrompt(content, systemPrompt)} />
+        ) : activeNav === "Exports" ? (
+          <ExportsView conversations={conversations} />
+        ) : (
+          <AnalyticsView />
         )}
       </div>
 
@@ -674,7 +698,7 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
           commands={commands}
           conversations={conversations}
           templatesOnly={menu === "templates"}
-          onOpenConversation={(id) => void openConversation(id)}
+          onOpenConversation={(id) => leave(() => void openConversation(id))}
           onUseTemplate={loadPrompt}
           onClose={() => setMenu(null)}
         />
@@ -695,30 +719,37 @@ function Workspace({ onSignOut }: { onSignOut?: () => void }) {
         />
       )}
 
-      {isNavigationOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden" role="dialog" aria-modal="true" aria-label="Navigation">
-          <button className="absolute inset-0 bg-black/50" onClick={() => setIsNavigationOpen(false)} aria-label="Close navigation" />
-          <aside className="relative h-full w-[min(18rem,85vw)]">
-            <AppSidebar {...sidebarProps} logoId="logo-mobile" />
-          </aside>
-        </div>
+      {runToDelete && (
+        <ConfirmDialog title="Delete this run?" action="Delete" onConfirm={() => deleteConversation(runToDelete.id)} onClose={() => setRunToDelete(null)}>
+          “{runToDelete.title}” and all its messages will be gone for good.
+        </ConfirmDialog>
+      )}
+      {pendingLeave && (
+        <ConfirmDialog title="Leave without saving?" action="Discard changes" onConfirm={pendingLeave.go} onClose={() => setPendingLeave(null)}>
+          Your edits on this screen have not been saved.
+        </ConfirmDialog>
       )}
 
-      {/* Stays mounted so the model picker can choose a default on narrow screens too. */}
-      <div className={`fixed inset-0 z-50 xl:hidden ${isInspectorOpen ? "" : "hidden"}`} role="dialog" aria-modal="true" aria-label="Run settings">
-        <button className="absolute inset-0 bg-black/50" onClick={() => setIsInspectorOpen(false)} aria-label="Close settings" />
-        <aside className="relative ml-auto flex h-full w-[min(22rem,92vw)] flex-col bg-background">
-          <div className="flex h-14 shrink-0 items-center justify-between border-b pr-3 pl-5">
-            <p className="font-semibold">Run settings</p>
-            <Button onPress={() => setIsInspectorOpen(false)} variant="ghost" size="icon-sm" aria-label="Close settings">
-              <X />
-            </Button>
+      {isNavigationOpen && (
+        <Drawer label="Navigation" side="left" onClose={() => setIsNavigationOpen(false)}>
+          <AppSidebar {...sidebarProps} logoId="logo-mobile" />
+        </Drawer>
+      )}
+      {isInspectorOpen && (
+        <Drawer label="Run settings" side="right" onClose={() => setIsInspectorOpen(false)}>
+          <div className="flex h-full flex-col">
+            <div className="flex h-14 shrink-0 items-center justify-between border-b pr-3 pl-5">
+              <p className="font-semibold">Run settings</p>
+              <Button onPress={() => setIsInspectorOpen(false)} variant="ghost" size="icon-sm" aria-label="Close settings">
+                <X />
+              </Button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <InspectorPanel {...inspectorProps} />
+            </div>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <InspectorPanel {...inspectorProps} />
-          </div>
-        </aside>
-      </div>
+        </Drawer>
+      )}
     </main>
   )
 }

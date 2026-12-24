@@ -1,6 +1,14 @@
-import type { FeatureView } from "@/components/feature-workspace"
-
-export type NavigationItem = "Playground" | "Run history" | "Providers" | FeatureView
+export type NavigationItem =
+  | "Playground"
+  | "Compare models"
+  | "Prompt library"
+  | "Test suites"
+  | "Evaluations"
+  | "Safety checks"
+  | "Cost analytics"
+  | "Run history"
+  | "Exports"
+  | "Providers"
 
 export type RunMetric = {
   id: string
@@ -23,7 +31,8 @@ export type Message = {
   model?: string | null
   created_at?: string
   status?: "streaming" | "complete" | "error" | "stopped"
-  metrics?: RunMetric
+  metrics?: RunMetric | null
+  rating?: -1 | 1 | null
 }
 
 export type Conversation = {
@@ -32,15 +41,9 @@ export type Conversation = {
   created_at: string
   updated_at: string
   pinned: boolean
-  messages: Message[]
-}
-
-export type MetricsSummary = {
-  total_runs: number
-  completed_runs: number
+  models: string[]
   total_tokens: number
-  average_latency_ms: number
-  total_cost_usd: number | null
+  messages: Message[]
 }
 
 export type UsageToday = {
@@ -51,5 +54,3 @@ export type UsageToday = {
   max_output_tokens: number
   resets_at: string
 }
-
-export type PromptVariable = { id: string; name: string; value: string }
