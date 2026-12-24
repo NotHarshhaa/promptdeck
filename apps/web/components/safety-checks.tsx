@@ -1,183 +1,224 @@
 "use client"
 
-import { useState } from "react"
-import { Check, Copy, ShieldCheck } from "lucide-react"
+import { type FormEvent, useEffect, useMemo, useState } from "react"
+import { Check, Copy, Pencil, Play, ShieldCheck } from "lucide-react"
 
-import { Badge } from "@/components/ui/badge"
+import { ErrorMessage, Screen, ScreenHeader } from "@/components/screen"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Textarea } from "@/components/ui/textarea"
-import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip"
 import { errorText, requestJson } from "@/lib/api"
 
-type SafetyFinding = {
-  category: "secret" | "pii"
-  kind: string
-  severity: "medium" | "high" | "critical"
-  start: number
-  end: number
-  masked_match: string
-}
-type SafetyScan = {
-  safe: boolean
-  risk_level: "none" | "medium" | "high" | "critical"
-  findings: SafetyFinding[]
-  redacted_content: string
+type Finding = { category: "secret" | "pii"; kind: string; severity: "medium" | "high" | "critical"; start: number; end: number; masked_match: string }
+type Scan = { safe: boolean; findings: Finding[] }
+type SavedPrompt = { id: string; title: string; content: string }
+type Part = { text: string; index: number | null }
+
+const severityLabels = { critical: "Critical", high: "High risk", medium: "Personal detail" }
+
+/** Splits the text around its findings. The API counts whole characters, so an emoji is one, not two. */
+function splitText(text: string, findings: Finding[]): Part[] {
+  const characters = Array.from(text)
+  const parts: Part[] = []
+  let position = 0
+  findings.forEach((finding, index) => {
+    parts.push({ text: characters.slice(position, finding.start).join(""), index: null })
+    parts.push({ text: characters.slice(finding.start, finding.end).join(""), index })
+    position = finding.end
+  })
+  parts.push({ text: characters.slice(position).join(""), index: null })
+  return parts
 }
 
 export function SafetyChecks({ onUsePrompt }: { onUsePrompt: (content: string) => void }) {
-  const [notice, setNotice] = useState<string | null>(null)
-  const [isLoading, setIsLoading] = useState(false)
-  const [copiedRedacted, setCopiedRedacted] = useState(false)
-  const [scanContent, setScanContent] = useState("")
-  const [scan, setScan] = useState<SafetyScan | null>(null)
+  const [content, setContent] = useState("")
+  const [scan, setScan] = useState<Scan | null>(null)
+  const [kept, setKept] = useState<ReadonlySet<number>>(new Set())
+  const [prompts, setPrompts] = useState<SavedPrompt[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const [isBusy, setIsBusy] = useState(false)
+  const [isCopied, setIsCopied] = useState(false)
 
-  async function runSafetyScan() {
-    setIsLoading(true)
-    setNotice(null)
+  useEffect(() => {
+    // Picking a saved prompt is only a shortcut, so the screen still works without the library.
+    requestJson<SavedPrompt[]>("/api/prompts").then(setPrompts).catch(() => undefined)
+  }, [])
+
+  const parts = useMemo(() => (scan ? splitText(content, scan.findings) : []), [content, scan])
+  const cleaned = parts
+    .map((part) => (part.index === null || kept.has(part.index) ? part.text : scan!.findings[part.index].masked_match))
+    .join("")
+  const removed = scan ? scan.findings.length - kept.size : 0
+
+  async function check(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setIsBusy(true)
+    setError(null)
     try {
-      setScan(
-        await requestJson<SafetyScan>("/api/safety/scan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: scanContent }),
-        })
-      )
-    } catch (error) {
-      setNotice(errorText(error))
+      const result = await requestJson<Scan>("/api/safety/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content }),
+      })
+      setKept(new Set())
+      setScan(result)
+    } catch (caught) {
+      setError(errorText(caught))
     } finally {
-      setIsLoading(false)
+      setIsBusy(false)
+    }
+  }
+
+  function toggle(index: number) {
+    setKept((current) => {
+      const next = new Set(current)
+      if (!next.delete(index)) next.add(index)
+      return next
+    })
+  }
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(cleaned)
+      setIsCopied(true)
+      window.setTimeout(() => setIsCopied(false), 1400)
+    } catch {
+      setError("Your browser blocked copying. Use the prompt in the playground instead.")
     }
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 lg:py-9">
-      <div className="mx-auto max-w-6xl pb-10">
-        <div className="flex items-center gap-2">
-          <h1 className="text-[1.75rem] leading-tight font-semibold">Safety checks</h1>
-        </div>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Check a prompt for keys, passwords and personal details before you send it. Nothing you scan is stored or sent to a provider.
-        </p>
-        {notice && <div className="mt-5 rounded-lg bg-accent px-4 py-3 text-sm text-accent-foreground">{notice}</div>}
-        <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-2">
-          <Card className="border">
-            <CardHeader className="border-b">
-              <CardTitle>Prompt to check</CardTitle>
-              <CardDescription>
-                Patterns cover common API keys, private key headers, credential assignments, email addresses, and
-                phone numbers.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <Textarea
-                value={scanContent}
-                onChange={(event) => {
-                  setScanContent(event.target.value)
-                  setScan(null)
-                }}
-                placeholder="Paste draft prompt text to scan locally…"
-                className="h-72 resize-y font-mono text-sm"
-              />
-              <Button onPress={() => void runSafetyScan()} isDisabled={isLoading || !scanContent.trim()}>
-                <ShieldCheck /> {isLoading ? "Scanning…" : "Scan content"}
-              </Button>
-            </CardContent>
-          </Card>
-          <div className="space-y-4">
+    <Screen>
+      <ScreenHeader title="Safety checks" description="Find keys, passwords and personal details in a prompt before you send it to a model." />
+      <ErrorMessage>{error}</ErrorMessage>
+      <form onSubmit={check} className="mt-6 grid grid-cols-[minmax(0,1fr)] overflow-hidden rounded-xl border bg-card lg:grid-cols-[minmax(0,1fr)_23rem]">
+        <div className="flex flex-col p-5">
+          <div className="flex min-h-9 flex-wrap items-center justify-between gap-2">
             {scan ? (
               <>
-                <Card className={`border ${scan.safe ? "border-success/40" : "border-destructive/50"}`}>
-                  <CardHeader className="border-b">
-                    <div className="flex items-center justify-between gap-3">
-                      <CardTitle>
-                        {scan.safe
-                          ? "No likely sensitive content"
-                          : `${scan.findings.length} finding${scan.findings.length === 1 ? "" : "s"}`}
-                      </CardTitle>
-                      <Badge
-                        variant={
-                          scan.safe
-                            ? "secondary"
-                            : scan.risk_level === "critical"
-                              ? "destructive"
-                              : "outline"
-                        }
-                      >
-                        {scan.risk_level} risk
-                      </Badge>
-                    </div>
-                    <CardDescription>
-                      {scan.safe
-                        ? "The local pattern scan found no credential or PII matches."
-                        : "Review the redacted preview before sending this content externally."}
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="space-y-2">
-                    {scan.findings.map((finding, index) => (
-                      <div
-                        key={`${finding.kind}-${index}`}
-                        className={`flex items-center justify-between rounded-md bg-muted px-3 py-2 text-sm ${
-                          finding.severity === "critical"
-                            ? "font-medium" : ""
-                        }`}
-                      >
-                        <span>
-                          <strong>{finding.kind}</strong> · {finding.category}
-                        </span>
-                        <Badge
-                          variant={finding.severity === "critical" ? "destructive" : "outline"}
-                          className="text-[13px]"
-                        >
-                          {finding.severity}
-                        </Badge>
-                      </div>
-                    ))}
-                  </CardContent>
-                </Card>
-                <Card className="border">
-                  <CardHeader className="border-b">
-                    <div className="flex items-center justify-between gap-2">
-                      <CardTitle>Redacted preview</CardTitle>
-                      <div className="flex items-center gap-1.5">
-                        <TooltipTrigger>
-                          <Button
-                            onPress={async () => {
-                              await navigator.clipboard.writeText(scan.redacted_content)
-                              setCopiedRedacted(true)
-                              window.setTimeout(() => setCopiedRedacted(false), 1400)
-                            }}
-                            variant="outline"
-                            size="icon-xs"
-                            aria-label="Copy redacted preview"
-                          >
-                            {copiedRedacted ? <Check className="size-3 text-success" /> : <Copy className="size-3" />}
-                          </Button>
-                          <Tooltip>{copiedRedacted ? "Copied" : "Copy redacted content"}</Tooltip>
-                        </TooltipTrigger>
-                        <Button onPress={() => onUsePrompt(scan.redacted_content)} size="sm" variant="outline">
-                          Use in playground
-                        </Button>
-                      </div>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="">
-                    <pre className="max-h-80 overflow-auto whitespace-pre-wrap font-mono text-sm leading-6">
-                      {scan.redacted_content}
-                    </pre>
-                  </CardContent>
-                </Card>
+                <h2 className="text-sm font-medium">Checked prompt</h2>
+                <Button type="button" variant="ghost" size="sm" onPress={() => setScan(null)}>
+                  <Pencil /> Edit text
+                </Button>
               </>
             ) : (
-              <Card className="border">
-                <CardContent className="py-16 text-center text-sm text-muted-foreground">
-                  Results and a redacted copy will appear here. Pattern checks can miss things, so review sensitive prompts yourself.
-                </CardContent>
-              </Card>
+              <>
+                <label htmlFor="safety-content" className="text-sm font-medium">Prompt to check</label>
+                {prompts.length > 0 && (
+                  <select
+                    aria-label="Use a saved prompt"
+                    value=""
+                    onChange={(event) => setContent(prompts.find((prompt) => prompt.id === event.target.value)?.content ?? "")}
+                    className="field-select max-w-56"
+                  >
+                    <option value="" disabled>Use a saved prompt…</option>
+                    {prompts.map((prompt) => <option key={prompt.id} value={prompt.id}>{prompt.title}</option>)}
+                  </select>
+                )}
+              </>
+            )}
+          </div>
+          {scan ? (
+            <div className="mt-3 max-h-[32rem] min-h-80 flex-1 overflow-y-auto rounded-lg bg-secondary px-4 py-3 text-sm leading-7 break-words whitespace-pre-wrap">
+              {parts.map((part, position) => {
+                const index = part.index
+                if (index === null) return part.text
+                const isKept = kept.has(index)
+                return (
+                  <mark
+                    key={position}
+                    className={`rounded px-1 py-0.5 text-foreground ${
+                      isKept ? "bg-transparent outline outline-1 outline-muted-foreground/60" : "bg-destructive/15 line-through decoration-destructive"
+                    }`}
+                  >
+                    <span className="sr-only">{isKept ? "Kept: " : "Removed: "}</span>
+                    {part.text}
+                  </mark>
+                )
+              })}
+            </div>
+          ) : (
+            <Textarea
+              id="safety-content"
+              required
+              maxLength={50_000}
+              placeholder="Paste a prompt, log or email"
+              value={content}
+              onChange={(event) => setContent(event.target.value)}
+              className="mt-3 max-h-[32rem] min-h-80 flex-1 resize-none px-4 py-3 leading-7"
+            />
+          )}
+        </div>
+
+        <div className="flex flex-col border-t p-5 lg:border-t-0 lg:border-l">
+          <div aria-live="polite">
+            {!scan && (
+              <>
+                <h2 className="text-sm font-medium">What it looks for</h2>
+                <ul className="mt-3 space-y-2 text-sm text-muted-foreground">
+                  <li>OpenAI-style and AWS keys</li>
+                  <li>Private key blocks</li>
+                  <li>Passwords and tokens written as “password: …”</li>
+                  <li>Email addresses and phone numbers</li>
+                </ul>
+                <p className="mt-5 text-[13px] text-muted-foreground">The text goes to your PromptDeck server only. It is not saved or sent to a model.</p>
+              </>
+            )}
+            {scan?.safe && (
+              <div className="rounded-lg bg-success/10 p-4">
+                <p className="flex items-center gap-2 font-semibold">
+                  <ShieldCheck className="size-5 text-success" /> Nothing found
+                </p>
+                <p className="mt-1.5 text-sm text-muted-foreground">No keys, passwords or personal details matched.</p>
+              </div>
+            )}
+            {scan && !scan.safe && (
+              <fieldset>
+                <legend className="font-semibold">
+                  {scan.findings.length} {scan.findings.length === 1 ? "thing" : "things"} found
+                </legend>
+                <p className="mt-1 text-sm text-muted-foreground">Ticked items are removed. Untick anything that is fine to send.</p>
+                <ul className="mt-3 -ml-2 max-h-80 overflow-y-auto">
+                  {scan.findings.map((finding, index) => (
+                    <li key={index}>
+                      <label className="flex cursor-pointer items-start gap-3 rounded-lg px-2 py-2 text-sm hover:bg-muted">
+                        <input type="checkbox" checked={!kept.has(index)} onChange={() => toggle(index)} className="mt-0.5 size-4 shrink-0 accent-primary" />
+                        <span className="min-w-0">
+                          <span className="block font-medium">{finding.kind}</span>
+                          <span className={`block text-[13px] ${finding.severity === "medium" ? "text-muted-foreground" : "text-destructive"}`}>
+                            {severityLabels[finding.severity]}
+                          </span>
+                        </span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </fieldset>
+            )}
+            {scan && <p className="mt-4 text-[13px] text-muted-foreground">Pattern checks can miss things, so read sensitive prompts yourself too.</p>}
+          </div>
+          <div className="mt-5 flex flex-col gap-2 lg:mt-auto lg:pt-5">
+            {scan ? (
+              <>
+                {removed > 0 && (
+                  <p className="text-[13px] text-muted-foreground">
+                    The copy has {removed} {removed === 1 ? "part" : "parts"} replaced with [REDACTED].
+                  </p>
+                )}
+                <Button type="button" onPress={() => onUsePrompt(cleaned)}>
+                  <Play /> Use in playground
+                </Button>
+                <Button type="button" variant="outline" onPress={() => void copy()}>
+                  {isCopied ? <Check /> : <Copy />} {isCopied ? "Copied" : removed > 0 ? "Copy cleaned prompt" : "Copy prompt"}
+                </Button>
+              </>
+            ) : (
+              <Button type="submit" isDisabled={isBusy || !content.trim()}>
+                <ShieldCheck /> {isBusy ? "Checking…" : "Check prompt"}
+              </Button>
             )}
           </div>
         </div>
-      </div>
-    </div>
+      </form>
+    </Screen>
   )
 }
